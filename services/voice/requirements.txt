@@ -1,0 +1,6 @@
+# Pins torch/torchaudio 2.6.0 (installed first from the CPU or CUDA index, see Dockerfile), transformers, ...
+chatterbox-tts==0.1.7
+fastapi>=0.115
+uvicorn[standard]>=0.34
+python-multipart>=0.0.20
+soundfile>=0.12.1

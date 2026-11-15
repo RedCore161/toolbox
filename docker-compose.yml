@@ -15,11 +15,26 @@ services:
 
   backend:
     build: ./backend
-    env_file: .env
+    # Explicit list instead of env_file, so VAULT_PASSPHRASE stays inside the vault container.
     environment:
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY in .env}
+      DJANGO_DEBUG: ${DJANGO_DEBUG:-0}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
       POSTGRES_HOST: db
+      POSTGRES_DB: ${POSTGRES_DB:-toolbox}
+      POSTGRES_USER: ${POSTGRES_USER:-toolbox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-toolbox}
       STT_URL: http://stt:8000
       VISION_URL: http://vision:8000
+      VAULT_URL: http://vault:8000
+      STEMS_URL: http://stems:8000
+      VOICE_URL: http://voice:8000
+      # Empty in .env (DOCKER_URL=) disables on-demand control; then run the ondemand services yourself.
+      DOCKER_URL: ${DOCKER_URL-http://docker-proxy:2375}
+      SERVICE_TIMEOUT: ${SERVICE_TIMEOUT:-600}
+      SERVICE_START_TIMEOUT: ${SERVICE_START_TIMEOUT:-300}
+      AUDIO_FETCH_MAX_DURATION: ${AUDIO_FETCH_MAX_DURATION:-1800}
+      AUDIO_FETCH_MAX_MB: ${AUDIO_FETCH_MAX_MB:-300}
     volumes:
       - media:/app/media
     ports:
@@ -27,10 +42,39 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      stt:
+      vault:
+        condition: service_healthy
+      docker-proxy:
         condition: service_started
-      vision:
-        condition: service_started
+
+  # OpenPGP encryption for snippets. Holds the only copy of the private key (vault-gnupg volume).
+  vault:
+    build: ./services/vault
+    environment:
+      VAULT_PASSPHRASE: ${VAULT_PASSPHRASE:?set VAULT_PASSPHRASE in .env}
+      VAULT_KEY_ALGO: ${VAULT_KEY_ALGO:-rsa4096}
+    volumes:
+      - vault-gnupg:/data/gnupg
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 2m
+
+  # Lets the backend list, start and stop containers, and nothing else (no create, exec, images,
+  # volumes, ...; see services/docker-proxy/haproxy.cfg). The backend never sees the Docker socket itself.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:v0.4.1
+    command: ["haproxy", "-f", "/etc/toolbox-proxy/haproxy.cfg"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./services/docker-proxy/haproxy.cfg:/etc/toolbox-proxy/haproxy.cfg:ro
+
+  # ── On-demand services ──────────────────────────────────────────────────────
+  # Profile "ondemand": `docker compose up` doesn't start them. The backend starts them when the
+  # frontend needs them, and they exit after IDLE_TIMEOUT seconds without requests.
+  # Create the containers once: docker compose --profile ondemand create --build
 
   # Offline speech-to-text (Vosk / Kaldi), CPU only.
   stt:
@@ -38,8 +82,11 @@ services:
       context: ./services/stt
       args:
         VOSK_MODELS: ${VOSK_MODELS:-de=vosk-model-small-de-0.15,en=vosk-model-small-en-us-0.15}
+    profiles: [ondemand]
+    restart: "no"
     environment:
       DEFAULT_LANGUAGE: ${STT_DEFAULT_LANGUAGE:-de}
+      IDLE_TIMEOUT: ${STT_IDLE_TIMEOUT:-300}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s
@@ -50,12 +97,15 @@ services:
   # Runs on CPU by default; add docker-compose.gpu.yml for NVIDIA GPUs.
   vision:
     build: ./services/vision
+    profiles: [ondemand]
+    restart: "no"
     environment:
       WEVIS_MODEL: ${WEVIS_MODEL:-tencent/WeVisOne-VL-2B}
       WEVIS_DEVICE: ${WEVIS_DEVICE:-auto}
       WEVIS_DTYPE: ${WEVIS_DTYPE:-float16}
       WEVIS_MAX_PIXELS: ${WEVIS_MAX_PIXELS:-393216}
       WEVIS_DECODER_BATCH_SIZE: ${WEVIS_DECODER_BATCH_SIZE:-1}
+      IDLE_TIMEOUT: ${VISION_IDLE_TIMEOUT:-600}
       # Optional: the model is public; a token only raises Hugging Face rate limits.
       HF_TOKEN: ${HF_TOKEN:-}
       # The Xet download backend stalls inside Docker on some setups; plain HTTPS is reliable.
@@ -70,7 +120,45 @@ services:
       retries: 3
       start_period: 15m
 
+  # Demucs music source separation: vocals, drums, bass, other (htdemucs_6s adds guitar and piano).
+  # CPU build by default; docker-compose.gpu.yml builds it with CUDA. Model weights are baked into the image.
+  stems:
+    build:
+      context: ./services/stems
+      args:
+        DEMUCS_MODELS: ${DEMUCS_MODELS:-htdemucs,htdemucs_6s}
+    profiles: [ondemand]
+    restart: "no"
+    environment:
+      STEMS_DEVICE: ${STEMS_DEVICE:-auto}
+      STEMS_MAX_DURATION: ${STEMS_MAX_DURATION:-600}
+      IDLE_TIMEOUT: ${STEMS_IDLE_TIMEOUT:-300}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 1m
+
+  # Chatterbox VC (Resemble AI, MIT): speaks a message recording with the voice of another recording.
+  # CPU build by default (about 2x real time); docker-compose.gpu.yml builds it with CUDA. Weights baked in.
+  voice:
+    build: ./services/voice
+    profiles: [ondemand]
+    restart: "no"
+    environment:
+      VOICE_DEVICE: ${VOICE_DEVICE:-auto}
+      VOICE_MAX_DURATION: ${VOICE_MAX_DURATION:-180}
+      IDLE_TIMEOUT: ${VOICE_IDLE_TIMEOUT:-300}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 1m
+
 volumes:
   pgdata:
   media:
   hf-cache:
+  vault-gnupg:

@@ -91,4 +91,15 @@ REST_FRAMEWORK = {
 # Internal model services (docker compose service names).
 STT_URL = os.environ.get("STT_URL", "http://stt:8000")
 VISION_URL = os.environ.get("VISION_URL", "http://vision:8000")
+VAULT_URL = os.environ.get("VAULT_URL", "http://vault:8000")
+STEMS_URL = os.environ.get("STEMS_URL", "http://stems:8000")
+VOICE_URL = os.environ.get("VOICE_URL", "http://voice:8000")
+SERVICE_URLS = {"stt": STT_URL, "vision": VISION_URL, "stems": STEMS_URL, "voice": VOICE_URL}
 SERVICE_TIMEOUT = int(os.environ.get("SERVICE_TIMEOUT", 600))
+# stt / vision / stems / voice are started on demand through this Docker API (a socket proxy). Empty: manage them yourself.
+DOCKER_URL = os.environ.get("DOCKER_URL", "")
+# Audio studio "load from URL" (yt-dlp): longer or bigger media is refused before downloading.
+AUDIO_FETCH_MAX_DURATION = int(os.environ.get("AUDIO_FETCH_MAX_DURATION", 1800))
+AUDIO_FETCH_MAX_MB = int(os.environ.get("AUDIO_FETCH_MAX_MB", 300))
+# How long a request waits for a stopped service to boot (vision loads several GB of weights).
+SERVICE_START_TIMEOUT = int(os.environ.get("SERVICE_START_TIMEOUT", 300))

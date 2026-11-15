@@ -1,0 +1,7 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+# torch / torchaudio are installed by the Dockerfile from the PyTorch index (CPU or CUDA build).
+demucs==4.0.1
+soundfile==0.12.1
+numpy>=2.1,<2.3

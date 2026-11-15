@@ -4,13 +4,14 @@ import base64
 import io
 import os
 import re
+import signal
 import threading
 import time
 from contextlib import asynccontextmanager
 
 import numpy as np
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from PIL import Image
 from wevisone_vl import TASKS, WeVisOneVL
 from wevisone_vl.mask_decoder import FourierPE1D
@@ -29,6 +30,24 @@ COORD_RE = re.compile(r"<(\d{1,4})>")
 
 state: dict = {"model": None, "error": None, "last_error": None}
 lock = threading.Lock()
+
+
+# --- idle shutdown -----------------------------------------------------------
+# The container is started on demand by the backend; exiting after IDLE_TIMEOUT seconds without
+# requests frees its memory. Health checks don't count as activity. 0 disables it.
+IDLE_TIMEOUT = int(os.environ.get("IDLE_TIMEOUT", 0))
+activity = {"last": time.monotonic(), "busy": 0}
+
+
+def idle_watchdog(ready=lambda: True) -> None:
+    while True:
+        time.sleep(15)
+        if not ready():
+            activity["last"] = time.monotonic()
+        elif not activity["busy"] and time.monotonic() - activity["last"] > IDLE_TIMEOUT:
+            print(f"idle for {IDLE_TIMEOUT} s, shutting down", flush=True)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
 
 
 def fix_float16_decoder(model: WeVisOneVL) -> None:
@@ -66,10 +85,25 @@ def load() -> None:
 async def lifespan(_: FastAPI):
     # Load in the background so the first boot (multi-GB download) doesn't block the server.
     threading.Thread(target=load, daemon=True).start()
+    if IDLE_TIMEOUT:
+        # The idle clock starts once the model is loaded (or loading gave up), not during a long download.
+        threading.Thread(target=idle_watchdog, args=(lambda: state["model"] is not None or state["error"] is not None,), daemon=True).start()
     yield
 
 
 app = FastAPI(title="toolbox-vision", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def track_activity(request: Request, call_next):
+    if request.url.path == "/health":
+        return await call_next(request)
+    activity["busy"] += 1
+    try:
+        return await call_next(request)
+    finally:
+        activity["busy"] -= 1
+        activity["last"] = time.monotonic()
 
 
 def mask_to_png_b64(mask: np.ndarray) -> str:

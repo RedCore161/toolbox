@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import ImageJob, Transcription
+from .models import AudioJob, ImageJob, Snippet, Transcription
 
 
 @admin.register(Transcription)
@@ -12,3 +12,15 @@ class TranscriptionAdmin(admin.ModelAdmin):
 class ImageJobAdmin(admin.ModelAdmin):
     list_display = ("id", "kind", "task", "query", "created_at")
     list_filter = ("kind", "task")
+
+
+@admin.register(Snippet)
+class SnippetAdmin(admin.ModelAdmin):
+    list_display = ("id", "key_fingerprint", "created_at", "updated_at")
+    readonly_fields = ("ciphertext", "key_fingerprint", "created_at", "updated_at")
+
+
+@admin.register(AudioJob)
+class AudioJobAdmin(admin.ModelAdmin):
+    list_display = ("id", "kind", "name", "model", "created_at")
+    list_filter = ("kind", "model")

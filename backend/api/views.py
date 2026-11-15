@@ -1,21 +1,40 @@
+import json
+import re
+from pathlib import PurePosixPath
+
 from django.conf import settings
-from django.core.files.base import ContentFile
+from django.core.files.base import ContentFile, File
 from django.core.files.storage import default_storage
+from django.core.serializers.json import DjangoJSONEncoder
+from django.http import FileResponse
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from PIL import Image
-from rest_framework import status, viewsets
-from rest_framework.exceptions import APIException
+from rest_framework import mixins, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import APIException, NotFound, ValidationError
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from . import clients, imaging
-from .models import ImageJob, Transcription
+from . import clients, containers, downloads, imaging, transcode
+from .models import AudioJob, ImageJob, Snippet, Transcription
 from .serializers import (
     AnalyzeInput,
+    AudioJobSerializer,
     EditInput,
+    FetchAudioInput,
     ImageJobSerializer,
     MatteInput,
+    SeparateInput,
+    SnippetExportInput,
+    SnippetImportInput,
+    SnippetImportItem,
+    SnippetInput,
     TranscribeInput,
     TranscriptionSerializer,
+    VoiceInput,
+    VoiceMessageInput,
 )
 
 
@@ -47,13 +66,37 @@ def _matte(image_file, query: str) -> tuple[dict, Image.Image]:
     return result, imaging.combined_alpha(masks)
 
 
+def _service_health(service: str) -> dict:
+    try:
+        state = containers.state(service)
+    except containers.ContainerError as exc:
+        return {"ok": False, "state": "unknown", "detail": str(exc.detail)}
+    if state not in ("running", "unmanaged"):
+        return {"ok": False, "state": state, "detail": state}
+    return {"state": state, **clients.health(settings.SERVICE_URLS[service])}
+
+
 class HealthView(APIView):
     def get(self, request):
         return Response({
             "backend": {"ok": True},
-            "stt": clients.health(settings.STT_URL),
-            "vision": clients.health(settings.VISION_URL),
+            "stt": _service_health("stt"),
+            "vision": _service_health("vision"),
+            "stems": _service_health("stems"),
+            "voice": _service_health("voice"),
+            "vault": clients.health(settings.VAULT_URL),
         })
+
+
+class ServiceControlView(APIView):
+    """POST /api/services/<stt|vision|stems|voice>/<start|stop>/: the frontend wakes a service before it's needed.
+    Services also start on their first request and stop themselves after IDLE_TIMEOUT."""
+
+    def post(self, request, service, action):
+        if not containers.enabled():
+            raise NotFound("On-demand services are disabled (DOCKER_URL is not set).")
+        containers.start(service) if action == "start" else containers.stop(service)
+        return Response({"state": containers.state(service)})
 
 
 class TranscribeView(APIView):
@@ -144,6 +187,87 @@ class AnalyzeView(APIView):
         return Response(ImageJobSerializer(job, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 
+STEM_FILE = re.compile(r"[a-z0-9_]{1,32}\.flac")
+
+
+def _save_audio_outputs(job: AudioJob, archive) -> None:
+    """Store every <name>.flac of a service archive as audio/<stems|voice>/<job id>/<name>.flac."""
+    folder = "stems" if job.kind == AudioJob.Kind.SEPARATE else "voice"
+    for info in archive.infolist():
+        if not STEM_FILE.fullmatch(info.filename):
+            continue
+        with archive.open(info) as f:
+            job.outputs[PurePosixPath(info.filename).stem] = default_storage.save(
+                f"audio/{folder}/{job.pk}/{info.filename}", File(f, name=info.filename))
+    job.save(update_fields=["outputs"])
+
+
+class SeparateView(APIView):
+    """POST audio (any format ffmpeg reads, including video) -> stems as FLAC plus per-stem levels."""
+
+    def post(self, request):
+        data = SeparateInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        audio = data.validated_data["audio"]
+
+        with clients.separate(audio, data.validated_data["model"]) as (result, archive):
+            job = AudioJob.objects.create(source=audio, name=audio.name[:255], model=result["model"], result=result)
+            _save_audio_outputs(job, archive)
+        return Response(AudioJobSerializer(job, context={"request": request}).data, status=status.HTTP_201_CREATED)
+
+
+class VoiceConvertView(APIView):
+    """POST source (the message: what to say and how) + voice (a sample of the target speaker)
+    -> the message spoken with that voice (FLAC), the voice excerpt used, and speaker similarity."""
+
+    def post(self, request):
+        data = VoiceInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        source, voice = data.validated_data["source"], data.validated_data["voice"]
+
+        with clients.convert_voice(source, voice) as (result, archive):
+            result["voice_name"] = voice.name
+            job = AudioJob.objects.create(kind=AudioJob.Kind.VOICE, source=source, name=source.name[:255],
+                                          model=result["model"], result=result)
+            _save_audio_outputs(job, archive)
+        return Response(AudioJobSerializer(job, context={"request": request}).data, status=status.HTTP_201_CREATED)
+
+
+class FetchAudioView(APIView):
+    """POST {"url": ...} -> the audio track of a YouTube (or other yt-dlp supported) video as a file.
+    Nothing is stored; the studio loads it as a local file, so Separate uploads it like any other."""
+
+    def post(self, request):
+        data = FetchAudioInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        file, filename, content_type = downloads.fetch_audio(data.validated_data["url"])
+        return FileResponse(file, as_attachment=True, filename=filename, content_type=content_type)
+
+
+class VoiceMessageView(APIView):
+    """POST audio -> the same audio as a voice message (mono OGG/Opus, 32 kbit/s). Nothing is stored."""
+
+    def post(self, request):
+        data = VoiceMessageInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        file = transcode.voice_message(data.validated_data["audio"])
+        return FileResponse(file, as_attachment=True, filename="voice-message.ogg", content_type="audio/ogg")
+
+
+class AudioJobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.DestroyModelMixin,
+                      viewsets.GenericViewSet):
+    """Past separations and voice conversions. DELETE also removes the uploaded file and the results."""
+
+    queryset = AudioJob.objects.all()
+    serializer_class = AudioJobSerializer
+
+    def perform_destroy(self, job):
+        for path in [job.source.name, *job.outputs.values()]:
+            if path:
+                default_storage.delete(path)
+        job.delete()
+
+
 class TranscriptionViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Transcription.objects.all()
     serializer_class = TranscriptionSerializer
@@ -152,3 +276,127 @@ class TranscriptionViewSet(viewsets.ReadOnlyModelViewSet):
 class ImageJobViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = ImageJob.objects.all()
     serializer_class = ImageJobSerializer
+
+
+# --- snippets -----------------------------------------------------------------
+
+SNIPPET_FIELDS = ("title", "language", "content")
+EXPORT_FORMAT = "toolbox-snippets"
+
+
+def _encrypt_snippets(items: list[dict]) -> tuple[list[str], str]:
+    result = clients.encrypt([json.dumps({k: item[k] for k in SNIPPET_FIELDS}) for item in items])
+    return result["items"], result["fingerprint"]
+
+
+def _snippet_data(snippet: Snippet, fields: dict) -> dict:
+    return {"id": snippet.pk, **fields, "created_at": snippet.created_at, "updated_at": snippet.updated_at}
+
+
+def _decrypt_snippets(snippets) -> list[dict]:
+    """Snippets the vault key can't open (encrypted on another server) are returned as `locked`."""
+    snippets = list(snippets)
+    plaintexts = clients.decrypt([s.ciphertext for s in snippets]) if snippets else []
+    out = []
+    for snippet, text in zip(snippets, plaintexts):
+        if text is None:
+            fields = {"title": f"Cannot decrypt (key ...{snippet.key_fingerprint[-16:]})", "language": "",
+                      "content": "", "locked": True}
+        else:
+            fields = {k: v for k, v in json.loads(text).items() if k in SNIPPET_FIELDS}
+        out.append(_snippet_data(snippet, fields))
+    return out
+
+
+class SnippetViewSet(viewsets.ViewSet):
+    """Encrypted code snippets. Plaintext only exists in memory here and in the response."""
+
+    permission_classes = [IsAuthenticated]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response["Cache-Control"] = "no-store"
+        return response
+
+    def list(self, request):
+        return Response(_decrypt_snippets(Snippet.objects.all()))
+
+    def retrieve(self, request, pk=None):
+        return Response(_decrypt_snippets([get_object_or_404(Snippet, pk=pk)])[0])
+
+    def create(self, request):
+        data = SnippetInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        [ciphertext], fingerprint = _encrypt_snippets([data.validated_data])
+        snippet = Snippet.objects.create(ciphertext=ciphertext, key_fingerprint=fingerprint)
+        return Response(_snippet_data(snippet, data.validated_data), status=status.HTTP_201_CREATED)
+
+    def update(self, request, pk=None):
+        snippet = get_object_or_404(Snippet, pk=pk)
+        data = SnippetInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        [snippet.ciphertext], snippet.key_fingerprint = _encrypt_snippets([data.validated_data])
+        snippet.updated_at = timezone.now()
+        snippet.save()
+        return Response(_snippet_data(snippet, data.validated_data))
+
+    def destroy(self, request, pk=None):
+        get_object_or_404(Snippet, pk=pk).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=False, methods=["post"])
+    def export(self, request):
+        """All snippets as a portable JSON document; with a passphrase they are sealed with AES-256."""
+        data = SnippetExportInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        passphrase = data.validated_data["passphrase"]
+
+        decrypted = _decrypt_snippets(Snippet.objects.all())
+        items = [{k: d[k] for k in (*SNIPPET_FIELDS, "created_at", "updated_at")}
+                 for d in decrypted if not d.get("locked")]
+        document = {"format": EXPORT_FORMAT, "version": 1, "exported_at": timezone.now(), "count": len(items)}
+        if passphrase:
+            sealed = clients.encrypt([json.dumps(items, cls=DjangoJSONEncoder)], passphrase)["items"][0]
+            document |= {"encrypted": True, "cipher": "OpenPGP symmetric, AES-256", "data": sealed}
+        else:
+            document |= {"encrypted": False, "snippets": items}
+        return Response({"document": document, "skipped": len(decrypted) - len(items)})
+
+    @action(detail=False, methods=["post"], url_path="import")
+    def import_(self, request):
+        """Import an export from any toolbox; every snippet is re-encrypted with this server's key.
+        Snippets identical (title, language, content) to existing ones are skipped."""
+        data = SnippetImportInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        document, passphrase = data.validated_data["document"], data.validated_data["passphrase"]
+        if not isinstance(document, dict) or document.get("format") != EXPORT_FORMAT:
+            raise ValidationError({"document": "Not a toolbox snippets export."})
+
+        if document.get("encrypted"):
+            if not passphrase:
+                raise ValidationError({"passphrase": "This export is encrypted, enter its passphrase."})
+            items = json.loads(clients.decrypt([str(document.get("data", ""))], passphrase)[0])
+        else:
+            items = document.get("snippets")
+        parsed = SnippetImportItem(data=items, many=True)
+        parsed.is_valid(raise_exception=True)
+
+        existing = {tuple(d[k] for k in SNIPPET_FIELDS)
+                    for d in _decrypt_snippets(Snippet.objects.all()) if not d.get("locked")}
+        new = []
+        for item in parsed.validated_data:
+            key = tuple(item[k] for k in SNIPPET_FIELDS)
+            if key not in existing:
+                existing.add(key)
+                new.append(item)
+
+        if new:
+            ciphertexts, fingerprint = _encrypt_snippets(new)
+            now = timezone.now()
+            Snippet.objects.bulk_create([
+                Snippet(ciphertext=c, key_fingerprint=fingerprint,
+                        created_at=item.get("created_at", now), updated_at=item.get("updated_at", now))
+                for c, item in zip(ciphertexts, new)
+            ])
+        return Response({"imported": len(new), "skipped": len(parsed.validated_data) - len(new)},
+                        status=status.HTTP_201_CREATED)

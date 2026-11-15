@@ -16,10 +16,44 @@ async function postForm(url, formData) {
   return data;
 }
 
-// DRF errors are {"detail": "..."} or {"field": ["msg", ...]}.
+async function api(url, { method = "GET", body } = {}) {
+  const resp = await fetch(url, {
+    method,
+    headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (resp.status === 204) return null;
+  const data = await resp.json().catch(() => ({ detail: `${resp.status} ${resp.statusText}` }));
+  if (!resp.ok) throw Object.assign(new Error(errorText(data)), { status: resp.status });
+  return data;
+}
+
+// DRF errors are {"detail": "..."}, {"field": ["msg", ...]} or, for lists, [{...}, {...}].
 function errorText(data) {
+  if (typeof data !== "object" || data === null) return String(data);
+  if (Array.isArray(data)) return data.map(errorText).filter(Boolean).join(" · ");
   if (data.detail) return data.detail;
-  return Object.entries(data).map(([k, v]) => `${k}: ${[].concat(v).join(" ")}`).join(" · ");
+  return Object.entries(data).map(([k, v]) => `${k}: ${errorText(v)}`).join(" · ");
+}
+
+// navigator.clipboard only exists on secure origins (localhost / HTTPS); fall back for plain-HTTP LAN access.
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  const ta = Object.assign(document.createElement("textarea"), { value: text, readOnly: true });
+  ta.style.cssText = "position:fixed;opacity:0";
+  document.body.append(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("Copy failed");
+}
+
+function flash(button, text) {
+  const original = button.dataset.label ?? button.textContent;
+  button.dataset.label = original;
+  button.textContent = text;
+  clearTimeout(button._flash);
+  button._flash = setTimeout(() => (button.textContent = original), 1200);
 }
 
 function setMsg(el, text, { error = false, busy = false } = {}) {
@@ -43,15 +77,24 @@ function storage(key, value) {
 
 // ───────────── tabs ─────────────
 
+// Opening a tab wakes its model service so it is (nearly) ready by the time it's used.
+const TAB_SERVICE = { speech: "stt", vision: "vision", audio: "stems" };
+
 function showTab(name) {
+  if (!$(`#tab-${name}`)) name = "speech";
   $$(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.tab === name)));
   $$(".panel").forEach((p) => (p.hidden = p.id !== `tab-${name}`));
   storage("tab", name);
+  wake(TAB_SERVICE[name]);
+  if (name === "snippets") loadSnippets();
 }
 $$(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
-showTab(storage("tab") || "speech");
 
 // ───────────── service health ─────────────
+
+// Docker state per on-demand service: running, exited, created, missing, unmanaged (no Docker control), unknown.
+const serviceState = {};
+const STOPPED = ["exited", "created", "dead"];
 
 let healthTimer;
 async function pollHealth() {
@@ -59,18 +102,51 @@ async function pollHealth() {
   try {
     health = await (await fetch("/api/health/")).json();
   } catch { /* backend unreachable */ }
-  for (const service of ["stt", "vision"]) {
+  let busy = false;
+  for (const service of ["stt", "vision", "stems", "voice", "vault"]) {
     const info = health?.[service];
+    const state = info?.state;
     const chip = $(`.chip[data-service="${service}"]`);
-    const loading = !info?.ok && /loading/.test(info?.detail ?? "");
-    chip.className = `chip ${info?.ok ? "ok" : loading ? "loading" : "down"}`;
-    chip.title = info?.ok ? (info.device ?? info.languages?.join(", ") ?? "ok") : info?.detail ?? "unreachable";
+    if (state) serviceState[service] = state;
+    const off = STOPPED.includes(state);
+    const loading = !info?.ok && (state === "running" || /loading/.test(info?.detail ?? ""));
+    busy ||= loading;
+    chip.className = `chip ${info?.ok ? "ok" : off ? "off" : loading ? "loading" : "down"}`;
+    let title = info?.ok ? (info.device ?? info.languages?.join(", ") ?? info.fingerprint ?? "ok") : info?.detail ?? "unreachable";
+    if (off) title = "stopped, click to start";
+    else if (state === "missing") title = "no container: docker compose --profile ondemand create";
+    else if (info?.ok && state === "running") title += ", click to stop";
+    chip.title = title;
   }
   if (health?.stt?.languages) fillLanguages(health.stt.languages, health.stt.default);
-  const allOk = health?.stt?.ok && health?.vision?.ok;
+  if (health) document.dispatchEvent(new CustomEvent("health", { detail: health }));
   clearTimeout(healthTimer);
-  healthTimer = setTimeout(pollHealth, allOk ? 60_000 : 5_000);
+  // Poll quickly while a service boots; slowly otherwise, to notice idle shutdowns.
+  healthTimer = setTimeout(pollHealth, busy ? 3_000 : 30_000);
 }
+
+async function controlService(service, action) {
+  const chip = $(`.chip[data-service="${service}"]`);
+  chip.className = "chip loading";
+  try {
+    serviceState[service] = (await api(`/api/services/${service}/${action}/`, { method: "POST" })).state;
+  } catch (err) {
+    if (err.status !== 404) chip.title = err.message; // 404: Docker control disabled
+  }
+  pollHealth();
+}
+
+function wake(service) {
+  if (service && !["running", "missing", "unmanaged"].includes(serviceState[service])) controlService(service, "start");
+}
+
+$$("button.chip").forEach((chip) =>
+  chip.addEventListener("click", () => {
+    const { service } = chip.dataset;
+    if (serviceState[service] === "running") controlService(service, "stop");
+    else if (STOPPED.includes(serviceState[service])) controlService(service, "start");
+  }),
+);
 
 function fillLanguages(languages, fallback) {
   const select = $("#language");
@@ -80,7 +156,6 @@ function fillLanguages(languages, fallback) {
   if (languages.includes(saved)) select.value = saved;
 }
 $("#language").addEventListener("change", (e) => storage("language", e.target.value));
-pollHealth();
 
 // ───────────── speech to text ─────────────
 
@@ -232,7 +307,8 @@ async function transcribe(file) {
   if (language) form.append("language", language);
 
   speech.recordBtn.disabled = true;
-  setMsg(speech.msg, "Transcribing…", { busy: true });
+  const cold = serviceState.stt && serviceState.stt !== "running";
+  setMsg(speech.msg, cold ? "Starting speech service and transcribing…" : "Transcribing…", { busy: true });
   try {
     const result = await postForm("/api/stt/transcribe/", form);
     if (result.text) {
@@ -258,7 +334,7 @@ function insertAtCursor(textarea, text) {
 }
 
 $("#copy").addEventListener("click", async () => {
-  await navigator.clipboard.writeText(speech.transcript.value);
+  await copyText(speech.transcript.value);
   setMsg(speech.msg, "Copied to clipboard.");
 });
 $("#clear").addEventListener("click", () => {
@@ -363,10 +439,11 @@ vision.form.addEventListener("submit", async (e) => {
 
   vision.run.disabled = true;
   const started = performance.now();
+  const label = serviceState.vision && serviceState.vision !== "running" ? "Starting vision service…" : "Running…";
   const tick = setInterval(() => {
-    setMsg(vision.msg, `Running… ${formatTime((performance.now() - started) / 1000)}`, { busy: true });
+    setMsg(vision.msg, `${label} ${formatTime((performance.now() - started) / 1000)}`, { busy: true });
   }, 500);
-  setMsg(vision.msg, "Running…", { busy: true });
+  setMsg(vision.msg, label, { busy: true });
   try {
     renderResult(await postForm(url, form));
     setMsg(vision.msg, "");
@@ -429,3 +506,229 @@ function drawDetections(detections, width, height) {
     svg.append(rect, text);
   }
 }
+
+// ───────────── snippets ─────────────
+
+const snip = {
+  list: $("#snippets"),
+  msg: $("#snip-msg"),
+  search: $("#snip-search"),
+  items: [],
+  loaded: false,
+  editing: null, // snippet id, "new" or null
+  pendingImport: null,
+};
+
+async function loadSnippets({ force = false } = {}) {
+  if (snip.loaded && !force) return;
+  setMsg(snip.msg, "Decrypting…", { busy: true });
+  try {
+    snip.items = await api("/api/snippets/");
+    snip.loaded = true;
+    $("#snip-login").hidden = true;
+    $("#snip-toolbar").hidden = false;
+    setMsg(snip.msg, "");
+  } catch (err) {
+    const needsLogin = err.status === 401 || err.status === 403;
+    $("#snip-login").hidden = !needsLogin;
+    $("#snip-toolbar").hidden = needsLogin;
+    snip.items = [];
+    setMsg(snip.msg, needsLogin ? "" : err.message, { error: !needsLogin });
+  }
+  renderSnippets();
+}
+
+function renderSnippets() {
+  const q = snip.search.value.trim().toLowerCase();
+  const visible = snip.items.filter((s) => !q || [s.title, s.language, s.content].some((v) => v.toLowerCase().includes(q)));
+  snip.list.replaceChildren(
+    ...(snip.editing === "new" ? [snippetEditor()] : []),
+    ...visible.map((s) => (snip.editing === s.id ? snippetEditor(s) : snippetView(s))),
+  );
+  if (!snip.list.children.length && snip.loaded) {
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = q ? "No snippet matches." : "No snippets yet.";
+    snip.list.append(p);
+  }
+  $("#snip-languages").replaceChildren(
+    ...[...new Set(snip.items.map((s) => s.language).filter(Boolean))].sort().map((l) => new Option(l)),
+  );
+}
+
+async function copied(text) {
+  try {
+    await copyText(text);
+    return "Copied";
+  } catch {
+    return "Failed";
+  }
+}
+
+function snippetView(s) {
+  const card = $("#snip-view").content.firstElementChild.cloneNode(true);
+  card.querySelector(".snippet-title").textContent = s.title;
+  card.querySelector(".badge").textContent = s.language;
+  card.querySelector(".badge").hidden = !s.language;
+  card.classList.toggle("locked", Boolean(s.locked));
+  if (s.locked) card.title = "Encrypted with another server's key. Import it from an export instead.";
+
+  // One row per line; hovering a row reveals its copy button.
+  const lines = s.content.replace(/\n$/, "").split("\n");
+  const code = card.querySelector(".code");
+  code.hidden = Boolean(s.locked);
+  code.append(...lines.map((line, i) => {
+    const row = document.createElement("div");
+    row.className = "line";
+    row.innerHTML = '<span class="ln"></span><code></code><button class="copy-line" title="Copy this line">Copy</button>';
+    row.querySelector(".ln").textContent = i + 1;
+    row.querySelector("code").textContent = line || "​"; // keep empty lines their height
+    row.querySelector("button").addEventListener("click", async (e) => flash(e.currentTarget, await copied(line)));
+    return row;
+  }));
+
+  const [copyBtn, editBtn, deleteBtn] = ["copy", "edit", "delete"].map((a) => card.querySelector(`[data-act="${a}"]`));
+  copyBtn.hidden = editBtn.hidden = Boolean(s.locked);
+  copyBtn.addEventListener("click", async () => flash(copyBtn, await copied(s.content)));
+  editBtn.addEventListener("click", () => editSnippet(s.id));
+  deleteBtn.addEventListener("click", () => deleteSnippet(s));
+  return card;
+}
+
+function snippetEditor(s = { title: "", language: "", content: "" }) {
+  const form = $("#snip-edit").content.firstElementChild.cloneNode(true);
+  for (const name of ["title", "language", "content"]) form.elements[name].value = s[name];
+  const msg = form.querySelector(".hint");
+  form.querySelector('[data-act="cancel"]').addEventListener("click", () => editSnippet(null));
+  form.elements.content.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) form.requestSubmit();
+  });
+  form.addEventListener("keydown", (e) => e.key === "Escape" && editSnippet(null));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = {
+      title: form.elements.title.value.trim(),
+      language: form.elements.language.value.trim(),
+      content: form.elements.content.value,
+    };
+    form.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    setMsg(msg, "Encrypting…", { busy: true });
+    try {
+      const saved = s.id
+        ? await api(`/api/snippets/${s.id}/`, { method: "PUT", body })
+        : await api("/api/snippets/", { method: "POST", body });
+      snip.items = [saved, ...snip.items.filter((x) => x.id !== saved.id)];
+      snip.editing = null;
+      renderSnippets();
+    } catch (err) {
+      setMsg(msg, err.message, { error: true });
+      form.querySelectorAll("button").forEach((b) => (b.disabled = false));
+    }
+  });
+  requestAnimationFrame(() => form.elements[s.id ? "content" : "title"].focus());
+  return form;
+}
+
+function editSnippet(id) {
+  snip.editing = id;
+  renderSnippets();
+}
+
+async function deleteSnippet(s) {
+  if (!confirm(`Delete "${s.title}"? This cannot be undone.`)) return;
+  try {
+    await api(`/api/snippets/${s.id}/`, { method: "DELETE" });
+    snip.items = snip.items.filter((x) => x.id !== s.id);
+    renderSnippets();
+  } catch (err) {
+    setMsg(snip.msg, err.message, { error: true });
+  }
+}
+
+$("#snip-new").addEventListener("click", () => editSnippet("new"));
+snip.search.addEventListener("input", renderSnippets);
+
+// --- export / import ---
+
+function downloadJson(name, data) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$$("dialog [data-act=close]").forEach((b) => b.addEventListener("click", () => b.closest("dialog").close()));
+
+$("#snip-export").addEventListener("click", () => {
+  $("#export-form").reset();
+  setMsg($("#export-msg"), "");
+  $("#export-dialog").showModal();
+});
+
+$("#export-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const passphrase = $("#export-pass").value;
+  const msg = $("#export-msg");
+  if (passphrase !== $("#export-pass2").value) return setMsg(msg, "Passphrases don't match.", { error: true });
+  if (!passphrase && !confirm("Export without a passphrase? Every snippet will be readable in plain text.")) return;
+  setMsg(msg, "Exporting…", { busy: true });
+  try {
+    const { document: doc, skipped } = await api("/api/snippets/export/", { method: "POST", body: { passphrase } });
+    downloadJson(`snippets-${new Date().toISOString().slice(0, 10)}${doc.encrypted ? "" : "-PLAINTEXT"}.json`, doc);
+    $("#export-dialog").close();
+    setMsg(snip.msg, `Exported ${doc.count} snippet${doc.count === 1 ? "" : "s"}${doc.encrypted ? ", encrypted." : " as plaintext."}`
+      + (skipped ? ` Skipped ${skipped} locked.` : ""));
+  } catch (err) {
+    setMsg(msg, err.message, { error: true });
+  }
+});
+
+$("#snip-import").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  let doc;
+  try {
+    doc = JSON.parse(await file.text());
+  } catch {
+    return setMsg(snip.msg, `${file.name} is not a JSON file.`, { error: true });
+  }
+  if (doc?.format !== "toolbox-snippets") return setMsg(snip.msg, `${file.name} is not a snippets export.`, { error: true });
+  if (!doc.encrypted) return importSnippets(doc).catch(() => {});
+
+  snip.pendingImport = doc;
+  $("#import-form").reset();
+  $("#import-info").textContent = `${file.name}: ${doc.count ?? "?"} snippets, exported ${doc.exported_at?.slice(0, 10) ?? "?"}.`;
+  setMsg($("#import-msg"), "");
+  $("#import-dialog").showModal();
+});
+
+$("#import-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  setMsg($("#import-msg"), "Decrypting and re-encrypting…", { busy: true });
+  try {
+    await importSnippets(snip.pendingImport, $("#import-pass").value);
+    $("#import-dialog").close();
+  } catch (err) {
+    setMsg($("#import-msg"), err.message, { error: true });
+  }
+});
+
+// The server decrypts the export and re-encrypts every snippet with its own vault key.
+async function importSnippets(document, passphrase = "") {
+  setMsg(snip.msg, "Importing…", { busy: true });
+  try {
+    const { imported, skipped } = await api("/api/snippets/import/", { method: "POST", body: { document, passphrase } });
+    await loadSnippets({ force: true });
+    setMsg(snip.msg, `Imported ${imported} snippet${imported === 1 ? "" : "s"}` + (skipped ? `, ${skipped} already existed.` : "."));
+  } catch (err) {
+    setMsg(snip.msg, `Import failed: ${err.message}`, { error: true });
+    throw err;
+  }
+}
+
+// ───────────── start ─────────────
+
+showTab(storage("tab") || "speech");
+pollHealth();

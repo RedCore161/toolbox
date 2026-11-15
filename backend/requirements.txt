@@ -6,3 +6,6 @@ whitenoise>=6.9,<7
 requests>=2.32,<3
 Pillow>=11,<12
 numpy>=2.2,<3
+# YouTube changes often: rebuild the image (docker compose build --no-cache backend) to update.
+# [default] includes yt-dlp-ejs, the challenge-solver scripts that run in Deno.
+yt-dlp[default]>=2026.10.26

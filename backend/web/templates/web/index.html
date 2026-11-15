@@ -7,6 +7,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M9 12h14v11H9z' fill='none' stroke='white' stroke-width='2.5'/%3E%3Cpath d='M13 12V9h6v3' fill='none' stroke='white' stroke-width='2.5'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="{% static 'web/app.css' %}">
   <script src="{% static 'web/app.js' %}" defer></script>
+  <script src="{% static 'web/studio.js' %}" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -14,10 +15,16 @@
     <nav class="tabs" role="tablist">
       <button role="tab" class="tab" data-tab="speech" aria-selected="true">Speech to text</button>
       <button role="tab" class="tab" data-tab="vision" aria-selected="false">Image tools</button>
+      <button role="tab" class="tab" data-tab="audio" aria-selected="false">Audio studio</button>
+      <button role="tab" class="tab" data-tab="snippets" aria-selected="false">Snippets</button>
     </nav>
     <div class="status" id="status" aria-live="polite">
-      <span class="chip" data-service="stt"><i></i>Speech</span>
-      <span class="chip" data-service="vision"><i></i>Vision</span>
+      <!-- Speech and vision run on demand: click to start or stop. -->
+      <button class="chip" data-service="stt"><i></i>Speech</button>
+      <button class="chip" data-service="vision"><i></i>Vision</button>
+      <button class="chip" data-service="stems"><i></i>Stems</button>
+      <button class="chip" data-service="voice"><i></i>Voice</button>
+      <span class="chip" data-service="vault"><i></i>Vault</span>
     </div>
   </header>
 
@@ -145,6 +152,231 @@
           <details id="raw" hidden><summary>Model output</summary><pre id="raw-text"></pre></details>
         </div>
       </div>
+    </section>
+
+    <!-- ───────────── Audio studio ───────────── -->
+    <section class="panel" id="tab-audio" hidden>
+      <div class="card audio-input">
+        <label class="drop drop-compact" id="audio-drop">
+          <input type="file" id="audio-files" accept="audio/*,video/*,.webm,.mkv,.mp4,.m4a,.flac,.ogg,.opus" multiple hidden>
+          <strong>Drop audio or video files</strong><span>mp3, wav, flac, webm, mp4, … or click to choose. Each file becomes a track.</span>
+        </label>
+        <form class="row" id="audio-url-form">
+          <input type="url" id="audio-url" class="grow" required autocomplete="off" aria-label="Video link"
+                 placeholder="…or paste a YouTube link (or another video/audio page)">
+          <button class="btn primary" id="audio-url-load" type="submit">Load audio</button>
+        </form>
+        <div class="row wrap">
+          <div class="field">
+            <label for="stem-model">Separation model</label>
+            <select id="stem-model">
+              <option value="">Default (4 stems)</option>
+            </select>
+          </div>
+          <div class="field grow">
+            <label for="audio-recent">Earlier results</label>
+            <div class="row">
+              <select id="audio-recent"><option value="">—</option></select>
+              <button class="btn ghost" id="audio-recent-load" disabled>Open</button>
+              <button class="btn ghost danger" id="audio-recent-delete" disabled title="Delete from the server">Delete</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card voice-card" id="voice-card">
+        <div class="voice-intro">
+          <strong>Voice conversion</strong>
+          <span class="hint">Says the message with another person's voice. Words, timing and pauses stay; the voice changes.
+            Clear speech without music works best (use the Vocals stem of a song).</span>
+        </div>
+        <div class="row wrap voice-row">
+          <div class="field grow">
+            <label for="voice-source">Message: what to say and how</label>
+            <div class="row">
+              <select id="voice-source"></select>
+              <label class="btn ghost file-btn" title="Add a file as a track and use it">File…
+                <input type="file" id="voice-source-file" accept="audio/*,video/*,.webm,.mkv,.mp4,.m4a,.flac,.ogg,.opus" hidden></label>
+              <button class="record small" type="button" data-rec="voice-source" aria-pressed="false"
+                title="Record from the microphone (the one chosen under Speech to text) and use the recording">
+                <span class="dot"></span><span class="label">Record</span></button>
+            </div>
+          </div>
+          <div class="field grow">
+            <label for="voice-target">Voice sample: who should say it</label>
+            <div class="row">
+              <select id="voice-target"></select>
+              <label class="btn ghost file-btn" title="Add a file as a track and use it">File…
+                <input type="file" id="voice-target-file" accept="audio/*,video/*,.webm,.mkv,.mp4,.m4a,.flac,.ogg,.opus" hidden></label>
+              <button class="record small" type="button" data-rec="voice-target" aria-pressed="false"
+                title="Record from the microphone (the one chosen under Speech to text) and use the recording">
+                <span class="dot"></span><span class="label">Record</span></button>
+            </div>
+          </div>
+          <button class="btn primary" id="voice-convert" disabled>Convert voice</button>
+        </div>
+        <p class="hint">10 s of speech from the voice sample are used. Runs locally; results carry an inaudible watermark.
+          Only use voices of people who agreed to it.</p>
+      </div>
+      <p class="hint" id="audio-msg" role="status"></p>
+
+      <div class="card studio" id="studio">
+        <div class="transport">
+          <button class="btn icon" id="tr-play" title="Play / pause (Space)" aria-label="Play" disabled>▶</button>
+          <button class="btn ghost icon" id="tr-stop" title="Stop and return to start (Home)" aria-label="Stop" disabled>■</button>
+          <button class="btn ghost icon" id="tr-loop" title="Loop the selection (L). Drag on the waveforms or the ruler to select." aria-pressed="false" disabled>⟲</button>
+          <span class="clock" id="tr-time">0:00.0 / 0:00.0</span>
+          <div class="meter master-meter" title="Master level" aria-hidden="true"><div id="tr-level"></div></div>
+          <label class="inline" title="Master volume">Master <input type="range" id="tr-master" min="0" max="1.5" step="0.01" value="1"></label>
+          <div class="row zoom">
+            <button class="btn ghost icon small" id="tr-zoom-out" title="Zoom out (Ctrl + wheel)" aria-label="Zoom out">−</button>
+            <button class="btn ghost small" id="tr-zoom-fit" title="Show the whole song">Fit</button>
+            <button class="btn ghost icon small" id="tr-zoom-in" title="Zoom in (Ctrl + wheel)" aria-label="Zoom in">+</button>
+          </div>
+          <button class="btn ghost small" id="tr-export" disabled title="Render the audible tracks (mute, solo, volume, pan) to a WAV file. Drag on the waveforms to export only a part.">Export mix</button>
+          <button class="btn ghost small" id="tr-voicemsg" disabled title="Like Export, as a voice message: mono OGG/Opus, the format WhatsApp, Telegram and Signal use for voice notes">Voice message</button>
+        </div>
+
+        <canvas class="overview" id="overview" height="40" title="Overview: where each track is active. Click to jump."></canvas>
+
+        <div class="studio-body" id="studio-body">
+          <div class="track-heads" id="track-heads"><div class="ruler-head"></div></div>
+          <div class="lanes" id="lanes">
+            <div class="lanes-inner" id="lanes-inner">
+              <canvas class="ruler" id="ruler" title="Click to seek, drag to select and loop"></canvas>
+              <div class="loop-region" id="loop-region" hidden></div>
+              <div class="playhead" id="playhead"></div>
+            </div>
+          </div>
+        </div>
+        <p class="hint studio-keys" id="studio-keys" hidden>
+          <span>Drag on the waveforms to select a part</span>
+          <span><kbd>X</kbd> cut it out of all tracks</span>
+          <span><kbd>Ctrl</kbd>+<kbd>Z</kbd> undo</span>
+          <span><kbd>Esc</kbd> clear the selection</span>
+          <span><kbd>L</kbd> loop it</span>
+          <span><kbd>↑</kbd> <kbd>↓</kbd> highlighted track louder / quieter by 5% (click a track to highlight it)</span>
+          <span><b>Export selection</b> saves only the selected part</span>
+          <span><kbd>Space</kbd> play / pause</span>
+          <span><kbd>Home</kbd> back to start</span>
+        </p>
+        <p class="empty" id="studio-empty">No tracks yet. Drop a song above, then click <b>Separate</b> on its track.</p>
+      </div>
+
+      <template id="track-head">
+        <div class="track-head">
+          <div class="row">
+            <i class="swatch"></i>
+            <span class="track-name"></span>
+            <button class="tbtn" data-act="mute" aria-pressed="false" title="Mute">M</button>
+            <button class="tbtn" data-act="solo" aria-pressed="false" title="Solo">S</button>
+          </div>
+          <div class="row track-info"><span class="track-stats"></span></div>
+          <div class="row track-mix">
+            <input type="range" data-act="volume" min="0" max="1" step="0.0025" value="0.5" aria-label="Volume" title="Volume (double-click: 100%)">
+            <span class="vol-val" title="Volume (↑ / ↓ on the highlighted track)">100%</span>
+            <input type="range" data-act="pan" min="-1" max="1" step="0.01" value="0" aria-label="Pan" title="Pan (double-click: center)">
+          </div>
+          <div class="row track-actions">
+            <button class="tbtn wide" data-act="separate" title="Split into stems on the server">Separate</button>
+            <button class="tbtn" data-act="view" title="Waveform / spectrogram">≋</button>
+            <a class="tbtn" data-act="download" title="Download" download>↓</a>
+            <button class="tbtn" data-act="remove" title="Remove track">×</button>
+          </div>
+        </div>
+      </template>
+    </section>
+
+    <!-- ───────────── Snippets ───────────── -->
+    <section class="panel" id="tab-snippets" hidden>
+      <div class="card" id="snip-login" hidden>
+        <p>Snippets can hold credentials, so they need a login.</p>
+        <div class="row">
+          <a class="btn primary" href="/admin/login/?next=/">Log in</a>
+          <small>No user yet? <code>docker compose exec backend python manage.py createsuperuser</code></small>
+        </div>
+      </div>
+
+      <div class="card snip-toolbar" id="snip-toolbar">
+        <input type="search" id="snip-search" placeholder="Search snippets" aria-label="Search snippets">
+        <button class="btn primary" id="snip-new">New snippet</button>
+        <button class="btn ghost" id="snip-export">Export</button>
+        <label class="btn ghost upload">
+          Import
+          <input type="file" id="snip-import" accept="application/json,.json" hidden>
+        </label>
+      </div>
+      <p class="hint" id="snip-msg" role="status"></p>
+      <div class="snippets" id="snippets"></div>
+
+      <template id="snip-view">
+        <article class="card snippet">
+          <header class="snippet-head">
+            <h3 class="snippet-title"></h3>
+            <span class="badge"></span>
+            <div class="row actions">
+              <button class="btn ghost small" data-act="copy">Copy</button>
+              <button class="btn ghost small" data-act="edit">Edit</button>
+              <button class="btn ghost small danger" data-act="delete">Delete</button>
+            </div>
+          </header>
+          <div class="code"></div>
+        </article>
+      </template>
+
+      <template id="snip-edit">
+        <form class="card snippet editing">
+          <div class="row wrap">
+            <input name="title" placeholder="Title" required maxlength="200" aria-label="Title" class="grow">
+            <input name="language" placeholder="Language, e.g. bash" maxlength="40" aria-label="Language" list="snip-languages">
+          </div>
+          <textarea name="content" rows="10" spellcheck="false" autocomplete="off" required aria-label="Content"
+                    placeholder="Paste or type the snippet. Ctrl+Enter saves."></textarea>
+          <div class="row">
+            <button class="btn primary" type="submit">Save</button>
+            <button class="btn ghost" type="button" data-act="cancel">Cancel</button>
+            <span class="hint" role="status"></span>
+          </div>
+        </form>
+      </template>
+      <datalist id="snip-languages"></datalist>
+
+      <dialog id="export-dialog">
+        <form id="export-form" class="stack">
+          <h2>Export snippets</h2>
+          <p class="hint">Import the file on any toolbox. It is re-encrypted with that server's key.</p>
+          <div class="field">
+            <label for="export-pass">Passphrase</label>
+            <input type="password" id="export-pass" autocomplete="new-password">
+          </div>
+          <div class="field">
+            <label for="export-pass2">Repeat passphrase</label>
+            <input type="password" id="export-pass2" autocomplete="new-password">
+          </div>
+          <small>The file is sealed with OpenPGP (AES-256). Leave both empty for a plaintext export that anyone with the file can read.</small>
+          <p class="hint error" id="export-msg" role="status"></p>
+          <div class="row end">
+            <button class="btn ghost" type="button" data-act="close">Cancel</button>
+            <button class="btn primary" type="submit">Export</button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog id="import-dialog">
+        <form id="import-form" class="stack">
+          <h2>Import encrypted export</h2>
+          <p class="hint" id="import-info"></p>
+          <div class="field">
+            <label for="import-pass">Passphrase</label>
+            <input type="password" id="import-pass" autocomplete="off" required>
+          </div>
+          <p class="hint error" id="import-msg" role="status"></p>
+          <div class="row end">
+            <button class="btn ghost" type="button" data-act="close">Cancel</button>
+            <button class="btn primary" type="submit">Import</button>
+          </div>
+        </form>
+      </dialog>
     </section>
   </main>
 </body>
