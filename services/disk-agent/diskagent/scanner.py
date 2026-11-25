@@ -119,6 +119,8 @@ def scan(roots: Sequence[str], rules: Rules, threshold_bytes: int, store_path: P
                 d.newest = st.st_mtime
             if file_type(entry.name) == "log":
                 d.log += size
+            if size < threshold_bytes and rules.keep_file(plain):
+                d.has_keep = True  # small keep file (e.g. Docker/WSL disk) protects its folder
             if size >= threshold_bytes:
                 safety = rules.classify_file(plain, st.st_mtime, now)
                 big_files.append(FileRow(plain, size, st.st_mtime, st.st_atime,

@@ -97,6 +97,17 @@ class Rules:
             return Safety("keep", _REASON_TOOLBOX)
         return None
 
+    def keep_file(self, path: str) -> Safety | None:
+        """Keep verdict for a file by its file-only/location rules, or None.
+
+        Cheap prefilter on the name so it can run for every file in a scan: only
+        file-only keep rules (vhd/vhdx, system files) can apply beyond the folder rules.
+        """
+        name = ntpath.basename(path).casefold()
+        if _ext(name) not in (".vhd", ".vhdx") and name not in _SYSTEM_FILES:
+            return None
+        return self._keep(path, True)
+
     def classify_file(self, path: str, mtime: float, now: float) -> Safety:
         keep = self._keep(path, True)
         if keep:

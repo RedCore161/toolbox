@@ -179,3 +179,15 @@ def test_progress_called(tmp_path, root):
     seen = []
     run(tmp_path, root, progress=seen.append)
     assert seen and all(isinstance(p, ScanProgress) for p in seen)
+
+
+def test_small_docker_disk_marks_folder_keep(tmp_path, root):
+    make(str(root / "Users" / "me" / "AppData" / "Local" / "Docker" / "wsl" / "small" / "ext4.vhdx"), 500)
+    make(str(root / "Users" / "me" / "AppData" / "Local" / "Docker" / "wsl" / "big" / "ext4.vhdx"), 2000)
+    make(str(root / "other" / "plain.bin"), 2000)
+    store = run(tmp_path, root)
+    small = store.lookup(str(root / "Users" / "me" / "AppData" / "Local" / "Docker" / "wsl" / "small"))
+    assert small.safety == "keep" and small.reason == "Contains system or unreadable items"
+    big_row = [r for r in big(store)[1] if os.path.basename(os.path.dirname(r.path)) == "big"][0]
+    assert big_row.safety == "keep" and big_row.reason == "Docker / WSL disk (see quick wins)"
+    assert store.lookup(str(root / "other")).safety == "check"
