@@ -185,7 +185,7 @@ def test_job_blocks_scan_and_empty(tree, api):
 def test_empty_recycle_bin(tree, api):
     r = api.post("/recycle-bin/empty")
     assert r.status_code == 200
-    assert r.json() == {"bytes": 0, "count": 0, "capacity": 100 * 1024 ** 2, "nuke_on_delete": False}
+    assert r.json() == {"bytes": 0, "count": 0, "capacity": 100 * 1024 ** 3, "nuke_on_delete": False}
     drive = os.path.splitdrive(str(tree.root))[0] + "\\"
     assert ("empty", drive) in tree.services.bin.calls
 
@@ -225,7 +225,7 @@ def test_windows_bin_empty_of_an_empty_bin_is_ok(monkeypatch):
         WindowsRecycleBin().empty("C:\\")
 
 
-def test_grown_folder_is_never_sent(tree):
+def test_grown_folder_is_never_sent(tree, no_bin_margin):
     from diskagent.jobs import PreflightError
     from diskagent.recyclebin import BinStatus
 
@@ -251,7 +251,7 @@ def test_total_bytes_uses_the_size_on_disk(tree):
     assert job.results[0].before == 500 and job.done_bytes == 500
 
 
-def test_item_refused_when_the_bin_fills_mid_job(tree):
+def test_item_refused_when_the_bin_fills_mid_job(tree, no_bin_margin):
     from dataclasses import replace
 
     from diskagent.recyclebin import BinStatus
@@ -266,7 +266,7 @@ def test_item_refused_when_the_bin_fills_mid_job(tree):
 
     def send_and_fill(path):
         real_send(path)
-        fake.bin_status = replace(fake.bin_status, bytes=fake.bin_status.bytes + 8000)  # 2000 left
+        fake.bin_status = replace(fake.bin_status, bytes=fake.bin_status.bytes + 5000)  # + a's 3000: 2000 left
 
     fake.send = send_and_fill
     job = wait_finished(svc, svc.jobs.submit("recycle", [a, b]).id)
@@ -276,7 +276,7 @@ def test_item_refused_when_the_bin_fills_mid_job(tree):
     assert job.state == "done"
 
 
-def test_item_refused_when_it_grew_mid_job(tree):
+def test_item_refused_when_it_grew_mid_job(tree, no_bin_margin):
     from diskagent.recyclebin import BinStatus
 
     a = tree.write("a.bin", 100)
@@ -294,3 +294,105 @@ def test_item_refused_when_it_grew_mid_job(tree):
     assert [(r.path, r.ok) for r in job.results] == [(a, True), (folder, False)]
     assert job.results[1].error.startswith("bigger than the whole Recycle Bin")
     assert ("send", folder) not in svc.bin.calls
+
+
+# ---- safety margin and post-send check ------------------------------------------
+GB = 1024 ** 3
+MB = 1024 ** 2
+
+
+def test_bin_margin_is_one_percent_but_at_least_256_mib():
+    from diskagent.jobs import bin_margin
+
+    assert bin_margin(10 * GB) == 256 * MB
+    assert bin_margin(100 * GB) == GB
+    assert bin_margin(0) == 256 * MB
+
+
+def test_preflight_keeps_the_margin_free(tree):
+    from diskagent.jobs import PreflightError, preflight_recycle
+    from diskagent.recyclebin import BinStatus
+
+    a = tree.write("a.bin", 1000)
+    b = tree.write("b.bin", 400)
+    tree.scan()
+    tree.services.bin.bin_status = BinStatus(99 * GB - 500, 9, 100 * GB, False)  # 1 GB + 500 bytes free
+    with pytest.raises(PreflightError) as exc:
+        preflight_recycle(tree.ctx, [a])  # 1000 bytes would leave less than the 1 GB margin
+    assert [p.reason for p in exc.value.problems] == [
+        "doesn't fit in the Recycle Bin: 1.0 GB free of 100.0 GB, and 1.0 GB must stay spare; empty it first"]
+    preflight_recycle(tree.ctx, [b])
+
+
+def test_item_refused_inside_the_margin(tree):
+    from dataclasses import replace
+
+    from diskagent.recyclebin import BinStatus
+
+    a = tree.write("a.bin", 300)
+    b = tree.write("b.bin", 300)
+    tree.scan()
+    svc = tree.services
+    svc.bin.bin_status = BinStatus(99 * GB - 1000, 9, 100 * GB, False)  # room for 1000 bytes beyond the margin
+    real_send = svc.bin.send
+
+    def send_and_fill(path):
+        real_send(path)
+        svc.bin.bin_status = replace(svc.bin.bin_status, bytes=svc.bin.bin_status.bytes + 500)
+
+    svc.bin.send = send_and_fill
+    job = wait_finished(svc, svc.jobs.submit("recycle", [a, b]).id)
+    assert [(r.path, r.ok) for r in job.results] == [(a, True), (b, False)]
+    assert job.results[1].error.startswith("doesn't fit in the Recycle Bin:")
+    assert ("send", b) not in svc.bin.calls
+
+
+NOT_IN_BIN = "Windows did not put this in the Recycle Bin — it may have been deleted permanently"
+
+
+def test_item_that_did_not_reach_the_bin_is_reported(tree, caplog):
+    from dataclasses import replace
+
+    a = tree.write("a.bin", 1000)
+    b = tree.write("b.bin", 2000)
+    tree.scan()
+    svc = tree.services
+    svc.bin.grows = False
+
+    def delete_permanently(path):  # what a nuking bin does: gone, and the bin didn't grow
+        svc.bin.calls.append(("send", path))
+        if path == a:
+            os.remove(path)
+        else:
+            svc.bin.bin_status = replace(svc.bin.bin_status, count=svc.bin.bin_status.count + 1)
+
+    svc.bin.send = delete_permanently
+    with caplog.at_level("ERROR", logger="diskagent"):
+        job = wait_finished(svc, svc.jobs.submit("recycle", [a, b]).id)
+    assert [(r.path, r.ok, r.error) for r in job.results] == [(a, False, NOT_IN_BIN), (b, True, None)]
+    assert {(e.path, e.ok, e.error) for e in svc.history.list()} == {(a, False, NOT_IN_BIN), (b, True, None)}
+    store = svc.store()
+    try:
+        assert store.lookup(a) is None  # gone from disk either way
+    finally:
+        store.close()
+    assert any(a in r.getMessage() and NOT_IN_BIN in r.getMessage() for r in caplog.records)
+
+
+def test_bin_that_cannot_be_checked_after_sending_is_reported(tree):
+    from diskagent.recyclebin import RecycleBinError
+
+    a = tree.write("a.bin", 1000)
+    tree.scan()
+    svc = tree.services
+    real_send = svc.bin.send
+
+    def send_then_fail(path):
+        real_send(path)
+        svc.bin.status_error = RecycleBinError("shell said no")
+
+    svc.bin.send = send_then_fail
+    job = wait_finished(svc, svc.jobs.submit("recycle", [a]).id)
+    assert not job.results[0].ok
+    assert job.results[0].error == ("sent to the Recycle Bin, but the bin can't be checked: shell said no; "
+                                    "look in the Recycle Bin before emptying it")

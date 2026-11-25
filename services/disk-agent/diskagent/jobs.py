@@ -25,6 +25,7 @@ history entry.
 """
 from __future__ import annotations
 
+import logging
 import ntpath
 import os
 import stat
@@ -50,9 +51,13 @@ CHANGED = "changed since the last scan, rescan first"
 IN_USE = "in use by another program; close it (e.g. Outlook) and try again"
 SCAN_RUNNING = "a scan is running, wait for it to finish"
 NUKE_ON_DELETE = "the Recycle Bin is set to delete files immediately"
+NOT_IN_BIN = "Windows did not put this in the Recycle Bin — it may have been deleted permanently"
+BIN_MARGIN_SHARE = 0.01
+BIN_MARGIN_MIN = 256 * 1024 ** 2
 MTIME_SLACK = 2.0  # FAT and network shares round timestamps
 JOBS_KEPT = 50
 _GB = 1024 ** 3
+log = logging.getLogger(__name__)
 _ATTR_DIRECTORY = 0x10
 
 
@@ -247,13 +252,23 @@ def _drive_root(path: str) -> str:
     return ntpath.splitdrive(norm(path))[0] + "\\"
 
 
+def bin_margin(capacity: int) -> int:
+    """Bytes the Recycle Bin must keep free besides what is sent. Sizes are logical; folders of many small
+    files take more on disk, and a bin that overflows makes Windows delete or evict without asking."""
+    return max(int(capacity * BIN_MARGIN_SHARE), BIN_MARGIN_MIN)
+
+
+def _bin_free(status: BinStatus) -> int:
+    return max(0, status.capacity - status.bytes)
+
+
 def _bigger_than_bin(status: BinStatus) -> str:
     return f"bigger than the whole Recycle Bin ({_gb(status.capacity)} GB); use Zip & replace or Move instead"
 
 
-def _no_room(status: BinStatus) -> str:
-    free = max(0, status.capacity - status.bytes)
-    return f"doesn't fit in the Recycle Bin: {_gb(free)} GB free of {_gb(status.capacity)} GB; empty it first"
+def _no_room(status: BinStatus, margin: int) -> str:
+    return (f"doesn't fit in the Recycle Bin: {_gb(_bin_free(status))} GB free of {_gb(status.capacity)} GB, "
+            f"and {_gb(margin)} GB must stay spare; empty it first")
 
 
 def _bin_status(ctx: Context, root: str) -> BinStatus:
@@ -283,14 +298,15 @@ def preflight_recycle(ctx: Context, paths: list[str], sizes: dict[str, int] | No
         if status.nuke_on_delete:
             problems += [Problem(p, NUKE_ON_DELETE) for p in items]
             continue
+        margin = bin_margin(status.capacity)
         fitting = 0
         for p in items:
-            if sizes[p] > status.capacity:
+            if sizes[p] + margin > status.capacity:
                 problems.append(Problem(p, _bigger_than_bin(status)))
             else:
                 fitting += sizes[p]
-        if fitting > max(0, status.capacity - status.bytes):
-            problems.append(Problem("", _no_room(status)))
+        if fitting and fitting + margin > _bin_free(status):
+            problems.append(Problem("", _no_room(status, margin)))
     if problems:
         raise PreflightError(problems)
 
@@ -326,16 +342,37 @@ def recycle_item(ctx: Context, job: Job, path: str, on_bytes: Callable[[int], No
     # Re-check right before sending: the item may have grown and earlier items have filled the bin.
     # Windows would otherwise silently delete an item that doesn't fit, or evict older bin items.
     size = measure_sizes(ctx, [path])[path]
-    status = _bin_status(ctx, _drive_root(path))
+    root = _drive_root(path)
+    status = _bin_status(ctx, root)
     if status.nuke_on_delete:
         raise ItemRefused(NUKE_ON_DELETE)
-    if size > status.capacity:
+    margin = bin_margin(status.capacity)
+    if size + margin > status.capacity:
         raise ItemRefused(_bigger_than_bin(status))
-    if size > max(0, status.capacity - status.bytes):
-        raise ItemRefused(_no_room(status))
+    if size + margin > _bin_free(status):
+        raise ItemRefused(_no_room(status, margin))
     ctx.bin.send(path)
     on_bytes(size)
-    return ItemResult(path, True, None, size, None, None)
+    problem = _not_in_bin(ctx, root, status)
+    if problem is None:
+        return ItemResult(path, True, None, size, None, None)
+    log.error("recycle %s: %s", path, problem)
+    if not os.path.lexists(extended(path)):
+        update_store(ctx, path, None)  # gone either way; the runner only updates the store for ok items
+    return ItemResult(path, False, None, size, None, problem)
+
+
+def _not_in_bin(ctx: Context, root: str, before: BinStatus) -> str | None:
+    """Did the bin grow by what was just sent? Windows deletes permanently, without telling, what its
+    bin won't take."""
+    try:
+        after = ctx.bin.status(root)
+    except RecycleBinError as exc:
+        return (f"sent to the Recycle Bin, but the bin can't be checked: {exc}; "
+                "look in the Recycle Bin before emptying it")
+    if after.bytes <= before.bytes and after.count <= before.count:
+        return NOT_IN_BIN
+    return None
 
 
 ACTIONS: dict[str, Callable[[Context, Job, str, Callable[[int], None], Event], ItemResult]] = {

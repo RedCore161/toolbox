@@ -36,14 +36,27 @@ def make_config(tmp_path, **overrides) -> Config:
     return replace(config, **overrides)
 
 
+GB = 1024 ** 3
+
+
+def _bytes_of(path: str) -> int:
+    p = Path(path)
+    if p.is_dir():
+        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+    return p.stat().st_size if p.exists() else 0
+
+
 @dataclass
 class FakeRecycleBin:
-    """Implements the RecycleBin Protocol; records calls as (name, argument)."""
+    """Implements the RecycleBin Protocol; records calls as (name, argument).
 
-    bin_status: BinStatus = field(default_factory=lambda: BinStatus(2 * MB, 3, 100 * MB, False))
+    send() leaves the item on disk but, like Windows, makes the bin grow by it (unless `grows` is off)."""
+
+    bin_status: BinStatus = field(default_factory=lambda: BinStatus(2 * MB, 3, 100 * GB, False))
     calls: list = field(default_factory=list)
     status_error: Exception | None = None  # raised by status() when set
     send_errors: dict = field(default_factory=dict)  # path -> exception raised by send(path)
+    grows: bool = True
 
     def status(self, drive: str) -> BinStatus:
         self.calls.append(("status", drive))
@@ -55,6 +68,9 @@ class FakeRecycleBin:
         self.calls.append(("send", path))
         if path in self.send_errors:
             raise self.send_errors[path]
+        if self.grows:
+            self.bin_status = replace(self.bin_status, bytes=self.bin_status.bytes + _bytes_of(path),
+                                      count=self.bin_status.count + 1)
 
     def empty(self, drive: str) -> None:
         self.calls.append(("empty", drive))
@@ -64,6 +80,15 @@ class FakeRecycleBin:
 def make_services(tmp_path, **config_overrides) -> Services:
     config = make_config(tmp_path, **config_overrides)
     return Services(config=config, bin=FakeRecycleBin(), history=History(config.data_dir / "history.db"))
+
+
+@pytest.fixture
+def no_bin_margin(monkeypatch):
+    """The Recycle Bin safety margin (>= 256 MiB) dwarfs byte-sized test files; tests of other bin rules
+    with tiny bins turn it off."""
+    from diskagent import jobs
+    monkeypatch.setattr(jobs, "BIN_MARGIN_MIN", 0)
+    monkeypatch.setattr(jobs, "BIN_MARGIN_SHARE", 0.0)
 
 
 @pytest.fixture

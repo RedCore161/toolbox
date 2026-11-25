@@ -97,7 +97,7 @@ def test_locked_file_refused(tree):
     assert preflight_common(tree.ctx, [folder]) == [folder]
 
 
-def test_recycle_bigger_than_bin(tree):
+def test_recycle_bigger_than_bin(tree, no_bin_margin):
     big = tree.write("big.bin", 2000)
     small = tree.write("small.bin", 500)
     tree.scan()
@@ -109,14 +109,14 @@ def test_recycle_bigger_than_bin(tree):
     preflight_recycle(tree.ctx, [small])
 
 
-def test_recycle_batch_overflow(tree):
+def test_recycle_batch_overflow(tree, no_bin_margin):
     a = tree.write("a.bin", 2000)
     b = tree.write("b.bin", 2000)
     tree.scan()
     tree.services.bin.bin_status = BinStatus(2000, 1, 5000, False)  # 3000 free
     with pytest.raises(PreflightError) as exc:
         preflight_recycle(tree.ctx, [a, b])
-    assert problems(exc) == {("", "doesn't fit in the Recycle Bin: 0.0 GB free of 0.0 GB; empty it first")}
+    assert problems(exc) == {("", "doesn't fit in the Recycle Bin: 0.0 GB free of 0.0 GB, and 0.0 GB must stay spare; empty it first")}
     preflight_recycle(tree.ctx, [a])
     drive = os.path.splitdrive(a)[0] + "\\"
     assert ("status", drive) in tree.services.bin.calls
@@ -140,7 +140,7 @@ def test_recycle_bin_unavailable_refuses(tree):
     assert problems(exc) == {("", "the Recycle Bin can't be checked right now: shell said no")}
 
 
-def test_recycle_preflight_collects_every_problem(tree):
+def test_recycle_preflight_collects_every_problem(tree, no_bin_margin):
     a = tree.write("a.bin", 2000)
     gone = tree.write("gone.bin", 10)
     tree.scan()
@@ -187,7 +187,7 @@ def _junction(link, target) -> None:
     _winapi.CreateJunction(str(target), str(link))
 
 
-def test_grown_folder_is_measured_on_disk(tree):
+def test_grown_folder_is_measured_on_disk(tree, no_bin_margin):
     tree.write("proj/a.bin", 100)
     folder = str(tree.root / "proj")
     tree.scan()
@@ -200,7 +200,7 @@ def test_grown_folder_is_measured_on_disk(tree):
     tree.services.bin.bin_status = BinStatus(8000, 1, 10000, False)  # 2000 free
     with pytest.raises(PreflightError) as exc:
         PREFLIGHT["recycle"](tree.ctx, [folder], None)
-    assert problems(exc) == {("", "doesn't fit in the Recycle Bin: 0.0 GB free of 0.0 GB; empty it first")}
+    assert problems(exc) == {("", "doesn't fit in the Recycle Bin: 0.0 GB free of 0.0 GB, and 0.0 GB must stay spare; empty it first")}
 
 
 def test_link_or_cloud_only_top_level_is_changed(tree, tmp_path):
@@ -221,7 +221,7 @@ def test_link_or_cloud_only_top_level_is_changed(tree, tmp_path):
     assert problems(exc) == {(str(folder), CHANGED), (cloud, CHANGED)}
 
 
-def test_folder_walk_skips_links_and_cloud_only(tree, tmp_path):
+def test_folder_walk_skips_links_and_cloud_only(tree, tmp_path, no_bin_margin):
     tree.write("proj/a.bin", 100)
     offline = tree.write("proj/placeholder.bin", 5000)
     _set_offline(offline)  # cloud-only: the scan does not count it either
