@@ -7,6 +7,10 @@ from django.conf import settings
 
 from . import clients
 
+# Submitting a job runs the agent's preflight (it walks every selected folder) and emptying the bin can
+# take long too: both may use nearly all of gunicorn's 600 s. destinations/ waits up to 60 s for the NAS.
+SLOW = 590
+
 # (method, regex on the path below /api/disk/, local_only, timeout in seconds)
 ROUTES = [
     ("GET", re.compile(r"summary/"), False, 30),
@@ -16,11 +20,11 @@ ROUTES = [
     ("POST", re.compile(r"estimate/"), False, 120),
     ("GET", re.compile(r"jobs/"), False, 30),
     ("GET", re.compile(r"jobs/[\w-]+/"), False, 30),
-    ("POST", re.compile(r"jobs/"), True, 30),
+    ("POST", re.compile(r"jobs/"), True, SLOW),
     ("POST", re.compile(r"jobs/[\w-]+/cancel/"), True, 30),
-    ("POST", re.compile(r"recycle-bin/empty/"), True, 30),
+    ("POST", re.compile(r"recycle-bin/empty/"), True, SLOW),
     ("GET", re.compile(r"history/"), False, 30),
-    ("GET", re.compile(r"destinations/"), False, 60),
+    ("GET", re.compile(r"destinations/"), False, 90),
 ]
 
 

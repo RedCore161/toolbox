@@ -120,6 +120,18 @@ class DiskProxyTests(TestCase):
             self.assertEqual(self.client.get("/api/disk/jobs/ab12/cancel/").status_code, 404)
         request.assert_not_called()
 
+    def test_timeouts(self):
+        from api import disk
+
+        # Submitting runs the agent's preflight, which walks every selected folder: up to just below
+        # gunicorn's 600 s. The agent waits up to 60 s for the NAS, so destinations/ gets more than that.
+        self.assertEqual(disk.match_route("POST", "jobs/"), (True, 590))
+        self.assertEqual(disk.match_route("POST", "recycle-bin/empty/"), (True, 590))
+        self.assertEqual(disk.match_route("GET", "destinations/"), (False, 90))
+        with patch("api.disk.requests.request", return_value=agent_response(201, {"id": "ab12"})) as request:
+            self.client.post("/api/disk/jobs/", {"action": "recycle"}, content_type="application/json", **self.local())
+        self.assertEqual(request.call_args.kwargs["timeout"], 590)
+
     def test_agent_down_503(self):
         with patch("api.disk.requests.request", side_effect=requests.ConnectionError("refused")):
             resp = self.client.get("/api/disk/summary/", **self.lan())
