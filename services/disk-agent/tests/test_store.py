@@ -168,3 +168,20 @@ def test_apply_removed_subtracts_log_bytes(tmp_path):
     assert s.lookup("C:\\a").log_bytes == 0
     assert s.lookup("C:\\a").size == 0
     s.close()
+
+
+def test_apply_removed_reports_the_dup_groups_it_touched(store):
+    store.set_duplicates([["C:\\a\\b\\movie.mp4", "C:\\a\\Top.iso"]])
+    assert store.apply_removed("C:\\a\\Top.iso") == {1}
+    assert [r.path for r in store.dup_group(1)] == ["C:\\a\\b\\movie.mp4"]
+    assert store.apply_removed("C:\\a\\b") == {1}
+    assert store.dup_group(1) == []
+    assert store.apply_removed("C:\\a\\c") == set()
+
+
+def test_clear_dup_group(store):
+    store.set_duplicates([["C:\\a\\b\\movie.mp4", "C:\\a\\Top.iso"]])
+    store.clear_dup_group("C:\\A\\TOP.ISO")
+    assert store.lookup("C:\\a\\Top.iso").dup_group is None
+    assert store.lookup("C:\\a\\b\\movie.mp4").dup_group == 1
+

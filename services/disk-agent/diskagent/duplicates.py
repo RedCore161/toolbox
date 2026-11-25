@@ -1,4 +1,4 @@
-"""Duplicate detection: size -> sampled hash -> full hash; marks older copies safe."""
+"""Duplicate detection: size -> sampled hash -> full hash; marks all copies but one safe."""
 import hashlib
 import time
 from collections import defaultdict
@@ -95,14 +95,41 @@ def find_duplicates(files: list[FileRow], progress: Callable[[int, int], None],
     return groups
 
 
+Tag = tuple[str, str]  # (safety, reason) by the classification rules alone
+
+
+def _settle(store: Store, rows: list[FileRow], rule_tag: Callable[[FileRow], Tag]) -> None:
+    """Tag one group: a single copy keeps its rule-based tag -- the newest copy that the rules don't
+    already call safe (the newest of all if they call every copy safe) -- and every other copy that
+    isn't "keep" becomes safe as a duplicate. So at least one copy is never green because of us."""
+    tags = {r.path: rule_tag(r) for r in rows}
+    candidates = [r for r in rows if tags[r.path][0] != "safe"] or rows
+    keeper = max(candidates, key=lambda r: (r.mtime, r.path))
+    for row in rows:
+        tag = tags[row.path]
+        if row is not keeper and tag[0] != "keep":
+            tag = ("safe", DUPLICATE_REASON)
+        if tag != (row.safety, row.reason):
+            store.set_safety(row.path, *tag)
+
+
 def mark_duplicates(store: Store, groups: list[list[str]]) -> None:
-    """Record dup groups; every copy but the newest (by mtime) becomes safe unless keep."""
+    """Record dup groups of a fresh scan and tag them (see `_settle`); its stored tags are the rules' tags."""
     store.set_duplicates(groups)
     for group in groups:
         rows = [r for r in (store.lookup(p) for p in group) if isinstance(r, FileRow)]
-        if len(rows) < 2:
+        if len(rows) >= 2:
+            _settle(store, rows, lambda r: (r.safety, r.reason))
+
+
+def refresh_groups(store: Store, groups: set[int], rule_tag: Callable[[FileRow], Tag]) -> None:
+    """Re-evaluate groups that lost copies (Store.apply_removed): one copy left is no duplicate any more
+    and gets its rule-based tag back; otherwise the copy that stays is picked again."""
+    for group in groups:
+        rows = store.dup_group(group)
+        if len(rows) >= 2:
+            _settle(store, rows, rule_tag)
             continue
-        newest = max(rows, key=lambda r: (r.mtime, r.path))
         for row in rows:
-            if row is not newest and row.safety != "keep":
-                store.set_safety(row.path, "safe", DUPLICATE_REASON)
+            store.clear_dup_group(row.path)
+            store.set_safety(row.path, *rule_tag(row))

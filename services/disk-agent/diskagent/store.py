@@ -168,7 +168,8 @@ class Store:
                 " newest_mtime = MAX(newest_mtime, ?), log_bytes = MAX(0, log_bytes + ?) WHERE key = ?",
                 (d_size, d_count, mtime or 0.0, d_log, paths.key(anc)))
 
-    def apply_removed(self, path: str) -> None:
+    def apply_removed(self, path: str) -> set[int]:
+        """The file or folder is gone. Returns the duplicate groups that lost a copy (re-evaluate them)."""
         k = paths.key(path)
         with self._lock:
             folder = self._db.execute("SELECT size, file_count, log_bytes FROM folders WHERE key=?",
@@ -176,17 +177,22 @@ class Store:
             if folder:
                 size, count, log = folder
                 lo, hi = _subtree_bounds(k)
+                groups = {g for (g,) in self._db.execute(
+                    "SELECT DISTINCT dup_group FROM files WHERE key>=? AND key<? AND dup_group IS NOT NULL",
+                    (lo, hi))}
                 self._db.execute("DELETE FROM folders WHERE key=? OR (key>=? AND key<?)", (k, lo, hi))
                 self._db.execute("DELETE FROM files WHERE key>=? AND key<?", (lo, hi))
             else:
-                file = self._db.execute("SELECT size, type FROM files WHERE key=?", (k,)).fetchone()
+                file = self._db.execute("SELECT size, type, dup_group FROM files WHERE key=?", (k,)).fetchone()
                 if not file:
-                    return
+                    return set()
                 size, count = file[0], 1
                 log = size if file[1] == "log" else 0
+                groups = {file[2]} if file[2] is not None else set()
                 self._db.execute("DELETE FROM files WHERE key=?", (k,))
             self._adjust_ancestors(path, -size, -count, d_log=-log)
             self._db.commit()
+        return groups
 
     def apply_added(self, row: FileRow) -> None:
         """A file appeared (or changed). A file already in the store adjusts its folders by the difference."""
@@ -211,6 +217,11 @@ class Store:
             for gid, group in enumerate(groups, start=1):
                 self._db.executemany("UPDATE files SET dup_group=? WHERE key=?",
                                      [(gid, paths.key(p)) for p in group])
+            self._db.commit()
+
+    def clear_dup_group(self, path: str) -> None:
+        with self._lock:
+            self._db.execute("UPDATE files SET dup_group = NULL WHERE key=?", (paths.key(path),))
             self._db.commit()
 
     def set_safety(self, path: str, tag: str, reason: str) -> None:
@@ -263,6 +274,12 @@ class Store:
                 return FileRow(*r)
             r = self._db.execute(f"SELECT {_FOLDER_COLS} FROM folders WHERE key=?", (k,)).fetchone()
         return FolderRow(*r) if r else None
+
+    def dup_group(self, group: int) -> list[FileRow]:
+        with self._lock:
+            rows = self._db.execute(f"SELECT {_FILE_COLS} FROM files WHERE dup_group=? ORDER BY key",
+                                    (group,)).fetchall()
+        return [FileRow(*r) for r in rows]
 
     def folder(self, path: str) -> FolderView | None:
         k = paths.key(path)

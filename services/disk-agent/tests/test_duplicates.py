@@ -121,3 +121,100 @@ def test_keep_file_in_group_stays_keep(store):
     r = rows(store)
     assert r[old.path].safety == "keep"
     assert r[old.path].reason == "System file"
+
+
+def test_newest_copy_safe_by_rule_does_not_make_every_copy_safe(store):
+    kept = FileRow(r"C:\docs\report.bin", 5, 1000, 1000, "other", "check", "")
+    temp = FileRow(r"C:\temp\report.bin", 5, 2000, 2000, "other", "safe", "Temporary files")
+    store.add_files([kept, temp])
+    mark_duplicates(store, [[kept.path, temp.path]])
+    r = rows(store)
+    assert (r[kept.path].safety, r[kept.path].reason) == ("check", "")  # the copy that stays
+    assert (r[temp.path].safety, r[temp.path].reason) == ("safe", DUP_REASON)
+
+
+def test_all_copies_safe_by_rule_newest_keeps_its_rule_tag(store):
+    old = FileRow(r"C:\temp\a.dmp", 5, 1000, 1000, "other", "safe", "Crash dump")
+    new = FileRow(r"C:\temp\b.dmp", 5, 2000, 2000, "other", "safe", "Crash dump")
+    store.add_files([old, new])
+    mark_duplicates(store, [[old.path, new.path]])
+    r = rows(store)
+    assert (r[old.path].safety, r[old.path].reason) == ("safe", DUP_REASON)
+    assert (r[new.path].safety, r[new.path].reason) == ("safe", "Crash dump")
+
+
+# ---- a removed copy re-evaluates its group (jobs.update_store) ----------------
+@pytest.fixture
+def dup_ctx(tmp_path):
+    from tests.conftest import make_services
+
+    svc = make_services(tmp_path, scan_roots=("C:\\",))
+    s = Store.create(svc.scan_db)
+    s.set_meta(threshold_bytes=0, roots=["C:\\"])
+    from diskagent.store import FolderRow
+    s.add_folders([FolderRow(r"C:\data", None, "data", 20, 4, 4000, 0, "check", ""),
+                   FolderRow(r"C:\data\sub", r"C:\data", "sub", 5, 1, 4000, 0, "check", "")])
+    s.add_files([FileRow(r"C:\data\a.bin", 5, 1000, 1000, "other", "check", ""),
+                 FileRow(r"C:\data\b.bin", 5, 2000, 2000, "other", "check", ""),
+                 FileRow(r"C:\data\c.bin", 5, 3000, 3000, "other", "check", ""),
+                 FileRow(r"C:\data\sub\d.bin", 5, 4000, 4000, "other", "check", "")])
+    s.close()
+    return svc
+
+
+def dup_rows(svc):
+    s = svc.store()
+    try:
+        return rows(s)
+    finally:
+        s.close()
+
+
+def mark(svc, groups):
+    s = svc.store()
+    try:
+        mark_duplicates(s, groups)
+    finally:
+        s.close()
+
+
+def test_last_copy_left_is_no_longer_a_duplicate(dup_ctx):
+    from diskagent.jobs import update_store
+
+    mark(dup_ctx, [[r"C:\data\a.bin", r"C:\data\b.bin"]])
+    assert dup_rows(dup_ctx)[r"C:\data\a.bin"].safety == "safe"
+    update_store(dup_ctx.jobs.ctx, r"C:\data\b.bin", None)  # the newest copy was recycled
+    a = dup_rows(dup_ctx)[r"C:\data\a.bin"]
+    assert (a.safety, a.reason, a.dup_group) == ("check", "", None)
+
+
+def test_newest_remaining_copy_loses_the_duplicate_tag(dup_ctx):
+    from diskagent.jobs import update_store
+
+    mark(dup_ctx, [[r"C:\data\a.bin", r"C:\data\b.bin", r"C:\data\c.bin"]])
+    update_store(dup_ctx.jobs.ctx, r"C:\data\c.bin", None)
+    r = dup_rows(dup_ctx)
+    assert (r[r"C:\data\b.bin"].safety, r[r"C:\data\b.bin"].reason) == ("check", "")
+    assert (r[r"C:\data\a.bin"].safety, r[r"C:\data\a.bin"].reason) == ("safe", DUP_REASON)
+    assert r[r"C:\data\a.bin"].dup_group == r[r"C:\data\b.bin"].dup_group is not None
+
+
+def test_removed_folder_re_evaluates_the_groups_inside(dup_ctx):
+    from diskagent.jobs import update_store
+
+    mark(dup_ctx, [[r"C:\data\a.bin", r"C:\data\sub\d.bin"]])
+    update_store(dup_ctx.jobs.ctx, r"C:\data\sub", None)
+    a = dup_rows(dup_ctx)[r"C:\data\a.bin"]
+    assert (a.safety, a.reason, a.dup_group) == ("check", "", None)
+
+
+def test_remaining_copy_gets_its_rule_tag_back(dup_ctx):
+    from diskagent.jobs import update_store
+
+    s = dup_ctx.store()
+    s.add_files([FileRow(r"C:\temp\x.dmp", 5, 500, 500, "other", "safe", "Crash dump")])
+    s.close()
+    mark(dup_ctx, [[r"C:\temp\x.dmp", r"C:\data\b.bin"]])
+    update_store(dup_ctx.jobs.ctx, r"C:\data\b.bin", None)
+    x = dup_rows(dup_ctx)[r"C:\temp\x.dmp"]
+    assert (x.safety, x.reason, x.dup_group) == ("safe", "Crash dump", None)

@@ -39,6 +39,7 @@ from typing import Callable, Iterator, Literal
 from . import winapi
 from .classify import Rules, file_type
 from .config import Config
+from .duplicates import refresh_groups
 from .paths import extended, is_within, norm, top_level_only
 from .recyclebin import BinStatus, RecycleBin, RecycleBinError
 from .scanner import is_cloud_only, is_link
@@ -525,7 +526,9 @@ def update_store(ctx: Context, path: str | None, target: str | None) -> None:
         return
     try:
         if path:
-            store.apply_removed(path)
+            groups = store.apply_removed(path)
+            if groups:  # a removed copy can leave the last copy tagged as a "safe" duplicate
+                refresh_groups(store, groups, lambda row: _rule_tag(ctx, row))
         if target:
             added = _added_row(ctx, store, target)
             if added is not None:
@@ -534,6 +537,11 @@ def update_store(ctx: Context, path: str | None, target: str | None) -> None:
         pass
     finally:
         store.close()
+
+
+def _rule_tag(ctx: Context, row: FileRow) -> tuple[str, str]:
+    safety = ctx.rules.classify_file(row.path, row.mtime, ctx.now())
+    return safety.tag, safety.reason
 
 
 def _added_row(ctx: Context, store: Store, target: str) -> FileRow | None:
