@@ -392,7 +392,7 @@ def create_app(config: Config, services: Services | None = None) -> FastAPI:
     # ---- jobs -------------------------------------------------------------
     @app.post("/estimate")
     def post_estimate(body: EstimateRequest):
-        """Expected zip sizes; read-only, reads the disk only (never the scan store)."""
+        """Expected zip sizes; read-only. Only local paths listed in the last scan are read."""
         try:
             result = archive.estimate_batch(svc.jobs.ctx, body.paths)
         except FileNotFoundError as exc:

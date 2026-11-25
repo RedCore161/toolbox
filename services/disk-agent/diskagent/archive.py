@@ -11,6 +11,7 @@ or cloud-only files is refused: those can't go into the zip, and deleting the or
 """
 from __future__ import annotations
 
+import errno
 import math
 import ntpath
 import os
@@ -166,11 +167,32 @@ def _preflight_zip_job(ctx: Context, paths: list[str], destination: str | None) 
     return collect(ctx, paths, preflight_zip)
 
 
+def _require_scanned(ctx: Context, top: list[str]) -> None:
+    """Only local paths the last scan listed are read (anyone on the LAN may call /estimate).
+    Raises ValueError for a UNC or device path, FileNotFoundError for a path not in the scan."""
+    for p in top:
+        if norm(p).startswith("\\\\"):  # \\server\share, \\?\..., \\.\...
+            raise ValueError(f"not a local path: {p}")
+    store = ctx.store()
+    if store is None:
+        missing = list(top)
+    else:
+        try:
+            missing = [p for p in top if store.lookup(p) is None]
+        finally:
+            store.close()
+    if missing:
+        raise FileNotFoundError(errno.ENOENT, "not in the last scan", missing[0])
+
+
 def estimate_batch(ctx: Context, paths: list[str]) -> dict:
     """Body of POST /estimate: estimates of the top-level paths and whether their zips fit.
-    Raises FileNotFoundError (with the plain path as `filename`) for a missing path."""
+    Raises FileNotFoundError (with the plain path as `filename`) for a path that is missing or not in
+    the last scan, ValueError for a path that isn't local."""
+    top = top_level_only(list(paths))
+    _require_scanned(ctx, top)
     items = []
-    for p in top_level_only(list(paths)):
+    for p in top:
         try:
             items.append(estimate(p))
         except FileNotFoundError as exc:

@@ -516,6 +516,7 @@ def test_cancel_between_verify_and_rename(ztree, monkeypatch):
 def test_estimate_endpoint(ztree, monkeypatch):
     text = ztree.root / "notes.txt"
     text.write_bytes(b"hello world\n" * 50000)
+    ztree.scan()
     with TestClient(create_app(ztree.services.config, ztree.services)) as api:
         api.headers["X-Agent-Token"] = TOKEN
         monkeypatch.setattr(shutil, "disk_usage", lambda p: Usage(100 * GB, 90 * GB, 10 * GB))
@@ -532,3 +533,24 @@ def test_estimate_endpoint(ztree, monkeypatch):
         missing = api.post("/estimate", json={"paths": [str(ztree.root / "gone")]})
         assert missing.status_code == 404
         assert api.post("/estimate", json={"paths": []}).status_code == 422
+
+
+def test_estimate_only_reads_what_the_scan_listed(ztree, tmp_path, monkeypatch):
+    listed = ztree.write("listed.bin", 1000)
+    ztree.scan()
+    unlisted = ztree.write("new.bin", 1000)  # on disk, but not in the scan
+    outside = tmp_path / "elsewhere.bin"
+    outside.write_bytes(b"x" * 1000)
+    read = []
+    real_estimate = archive.estimate
+    monkeypatch.setattr(archive, "estimate", lambda p, *a: read.append(p) or real_estimate(p, *a))
+    with TestClient(create_app(ztree.services.config, ztree.services)) as api:
+        api.headers["X-Agent-Token"] = TOKEN
+        assert api.post("/estimate", json={"paths": [listed]}).status_code == 200
+        for path in (unlisted, str(outside)):
+            r = api.post("/estimate", json={"paths": [listed, path]})
+            assert r.status_code == 404 and r.json()["detail"] == f"not found, rescan first: {path}"
+        for path in ("\\\\nas\\share\\x.bin", "//nas/share/x.bin", "\\\\?\\" + listed, "\\\\.\\" + listed):
+            r = api.post("/estimate", json={"paths": [path]})
+            assert r.status_code == 400 and "not a local path" in r.json()["detail"], path
+    assert read == [listed]
