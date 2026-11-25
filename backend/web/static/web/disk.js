@@ -15,7 +15,9 @@ const TYPES = {
 const ACTION_LABELS = { recycle: "Recycle", zip: "Zip & replace", move: "Move" };
 const STATE_LABELS = { queued: "Queued", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" };
 const ACTIVE = ["queued", "running"];
-const TOKEN_MISMATCH = "Disk agent token mismatch — check DISK_AGENT_TOKEN in .env and restart the agent";
+const TOKEN_MISMATCH = "Disk agent token mismatch — set the same DISK_AGENT_TOKEN in .env for both, then restart the agent "
+  + "and recreate the backend (docker compose up -d backend).";
+const MAYBE_QUEUED = "The agent may still be checking the selection — watch the jobs list before trying again.";
 const NOT_LOCAL = "Cleanup actions only work on the PC itself.";
 
 const disk = {
@@ -36,10 +38,11 @@ const disk = {
   failing: false, // the retry message is showing
   refreshFailing: false,
   seenScan: null, // {state, finished_at} of the last rendered summary, to notice finished scans
+  awaitJobUntil: 0, // keep polling until then: a submit timed out, its job may still show up
 };
 
 const msg = $("#disk-msg");
-const dialog = { el: $("#disk-dialog"), action: null, items: [] };
+const dialog = { el: $("#disk-dialog"), action: null, items: [], uncertain: false }; // uncertain: a submit may have queued a job
 
 // ───────────── helpers ─────────────
 
@@ -632,7 +635,7 @@ function itemList(items) {
 function openAction(action) {
   const items = topLevel();
   if (!items.length) return;
-  Object.assign(dialog, { action, items });
+  Object.assign(dialog, { action, items, uncertain: false });
   const n = plural(items.length, "item");
   const total = size(totalOf(items));
   resetDialog();
@@ -725,7 +728,7 @@ function updateMoveText() {
   $("#disk-dialog-lead").textContent = `Copies ${plural(dialog.items.length, "item")} (${size(totalOf(dialog.items))}) `
     + `to ${dest.path || "…"}, checks every copy, then deletes the originals permanently.`;
   $("#disk-dialog-notes").textContent = /^c:/i.test(dest.path) ? "This destination is on C:, so this frees no space." : "";
-  $("#disk-dialog-start").disabled = select.disabled || !dest.id || !canAct();
+  $("#disk-dialog-start").disabled = select.disabled || !dest.id || !canAct() || dialog.uncertain;
 }
 
 function showProblems(problems) {
@@ -755,6 +758,15 @@ async function submitAction(e) {
     renderJobs();
     schedulePoll();
   } catch (err) {
+    if (err.status === 503 || err.status === 504 || err.status === undefined) {
+      // The proxy (or the network) gave up, but the agent may still be checking and then queue the job:
+      // never offer Start again in this dialog, watch the jobs list instead.
+      dialog.uncertain = true;
+      setMsg($("#disk-dialog-msg"), MAYBE_QUEUED, { error: true });
+      disk.awaitJobUntil = Date.now() + 10 * 60_000;
+      poll();
+      return;
+    }
     setMsg($("#disk-dialog-msg"), err.status === 409 && err.data?.problems ? "" : err.message, { error: true });
     if (err.status === 409 && err.data?.problems) showProblems(err.data.problems); // selection stays as it is
     start.disabled = false;
@@ -779,7 +791,7 @@ async function submitEmpty(e) {
     await diskApi("recycle-bin/empty/", { method: "POST" });
     $("#disk-empty-dialog").close();
     renderSummary(await diskApi("summary/"));
-    if (dialog.el.open && dialog.action === "recycle") openAction("recycle"); // fresh room figure
+    if (dialog.el.open && dialog.action === "recycle" && !dialog.uncertain) openAction("recycle"); // fresh room figure
   } catch (err) {
     setMsg($("#disk-empty-msg"), err.message, { error: true });
   } finally {
@@ -876,7 +888,8 @@ async function poll() {
   recovered();
   renderSummary(summary); // also notices a finished scan
   const jobsBusy = handleJobs(jobs);
-  if (jobsBusy || summary.scan.state !== "idle") schedulePoll();
+  if (jobsBusy) disk.awaitJobUntil = 0;
+  if (jobsBusy || summary.scan.state !== "idle" || Date.now() < disk.awaitJobUntil) schedulePoll();
 }
 
 // ───────────── history ─────────────
