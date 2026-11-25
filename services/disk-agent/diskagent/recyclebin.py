@@ -22,6 +22,10 @@ class BinStatus:
     nuke_on_delete: bool
 
 
+class RecycleBinError(Exception):
+    """The bin could not be queried; callers must not assume it is empty."""
+
+
 class RecycleBin(Protocol):
     def status(self, drive: str) -> BinStatus: ...
 
@@ -68,8 +72,10 @@ class WindowsRecycleBin:
         info = _SHQUERYRBINFO()
         info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
         used = count = 0
-        if _shell32.SHQueryRecycleBinW(root, ctypes.byref(info)) == 0:
-            used, count = max(0, info.i64Size), max(0, info.i64NumItems)
+        hr = _shell32.SHQueryRecycleBinW(root, ctypes.byref(info))
+        if hr != 0:
+            raise RecycleBinError(f"SHQueryRecycleBinW failed for {root} (HRESULT 0x{hr & 0xFFFFFFFF:08X})")
+        used, count = max(0, info.i64Size), max(0, info.i64NumItems)
         max_mb, nuke = _bin_settings(root)
         if max_mb is not None and max_mb > 0:
             capacity = max_mb * 1024 ** 2

@@ -23,7 +23,7 @@ from .classify import Rules
 from .config import Config
 from .duplicates import find_duplicates, mark_duplicates
 from .quickwins import all_files, quick_wins
-from .recyclebin import RecycleBin, WindowsRecycleBin
+from .recyclebin import RecycleBin, RecycleBinError, WindowsRecycleBin
 from .scanner import scan
 from .store import FileFilter, FolderRow, History, Store
 
@@ -32,6 +32,45 @@ PUBLIC_PATHS = {"/health"}
 MIN_THRESHOLD_MB = 50
 _REPLACE_ATTEMPTS = 50
 _REPLACE_DELAY = 0.1
+_EXCLUSIVE_TIMEOUT = 30.0
+
+
+class Gate:
+    """Reader/writer gate: requests hold it shared, the scan swap takes it exclusively."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+
+    def acquire_shared(self) -> None:
+        with self._cond:
+            while self._writer:
+                self._cond.wait()
+            self._readers += 1
+
+    def release_shared(self) -> None:
+        with self._cond:
+            self._readers -= 1
+            self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self, timeout: float) -> Iterator[None]:
+        with self._cond:
+            self._writer = True  # new readers wait, so the swap cannot starve
+            try:
+                if not self._cond.wait_for(lambda: self._readers == 0, timeout):
+                    raise TimeoutError("readers still hold the scan store")
+            except BaseException:
+                self._writer = False
+                self._cond.notify_all()
+                raise
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
 
 
 @dataclass
@@ -46,6 +85,7 @@ class ScanState:
     cancel: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    pending_promote: bool = False  # scan-new.db is complete but could not be swapped in yet
 
 
 @dataclass
@@ -56,6 +96,8 @@ class Services:
     bin: RecycleBin
     history: History
     scan_state: ScanState = field(default_factory=ScanState)
+    gate: Gate = field(default_factory=Gate)
+    _promote_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def scan_db(self) -> Path:
@@ -67,12 +109,44 @@ class Services:
         Every call opens its own connection, so a connection is only ever used by one thread
         and nothing keeps scan.db open between requests (os.replace can swap it on Windows).
         """
-        if not self.scan_db.is_file():
-            return None
+        self.promote_pending()
+        self.gate.acquire_shared()
         try:
-            return Store.open(self.scan_db)
+            store = Store.open(self.scan_db)
         except (OSError, sqlite3.Error):
+            self.gate.release_shared()
             return None
+        close, released = store.close, []
+
+        def close_and_release() -> None:
+            try:
+                close()
+            finally:
+                if not released:
+                    released.append(True)
+                    self.gate.release_shared()
+
+        store.close = close_and_release  # type: ignore[method-assign]
+        return store
+
+    def promote_pending(self) -> None:
+        """Swap in a finished scan that could not replace scan.db earlier (best effort, never raises)."""
+        st = self.scan_state
+        new = self.config.data_dir / "scan-new.db"
+        if not st.pending_promote:
+            return
+        with self._promote_lock:
+            if not st.pending_promote:
+                return
+            if not new.is_file():
+                st.pending_promote = False
+                return
+            try:
+                with self.gate.exclusive(0.0):
+                    os.replace(new, self.scan_db)
+                st.pending_promote = False
+            except (OSError, TimeoutError):
+                pass  # a reader still holds scan.db; try again on the next request
 
 
 class ScanRequest(BaseModel):
@@ -90,16 +164,16 @@ def open_store(services: Services) -> Iterator[Store | None]:
 
 
 # ---- scan job ---------------------------------------------------------------
-def _replace_store(new: Path, current: Path) -> None:
-    """Atomically swap in the new scan; retries while a reader still holds the old file (Windows)."""
+def _replace_store(services: Services, new: Path) -> bool:
+    """Swap in the new scan under the exclusive gate. False if readers (or the OS) still hold scan.db."""
     for attempt in range(_REPLACE_ATTEMPTS):
         try:
-            os.replace(new, current)
-            return
-        except PermissionError:
-            if attempt == _REPLACE_ATTEMPTS - 1:
-                raise
-            time.sleep(_REPLACE_DELAY)
+            with services.gate.exclusive(_EXCLUSIVE_TIMEOUT):
+                os.replace(new, services.scan_db)
+            return True
+        except (PermissionError, TimeoutError):
+            time.sleep(_REPLACE_DELAY)  # e.g. a reader that bypassed the gate
+    return False
 
 
 def _discard(path: Path) -> None:
@@ -139,7 +213,8 @@ def run_scan(services: Services, threshold_bytes: int) -> None:
         mark_duplicates(store, groups)
         store.close()
         store = None
-        _replace_store(new_path, services.scan_db)
+        if not _replace_store(services, new_path):
+            st.pending_promote = True  # complete scan: kept and promoted by the next request
     except BaseException as exc:  # noqa: BLE001 - recorded for /summary, the old scan stays
         st.error = str(exc) or type(exc).__name__
         if store is not None:
@@ -153,10 +228,12 @@ def run_scan(services: Services, threshold_bytes: int) -> None:
 
 def start_scan(services: Services, threshold_mb: int | None) -> None:
     cfg, st = services.config, services.scan_state
+    services.promote_pending()
     with st.lock:
         if st.state != "idle" or st.job_running:
             raise HTTPException(409, "a scan or job is already running")
         st.state, st.error, st.progress = "scanning", None, None
+        st.pending_promote = False  # a rescan supersedes an unpromoted result
         st.started_at = time.time()
         st.cancel.clear()
         threshold = (threshold_mb or cfg.threshold_mb) * 1024 ** 2
@@ -190,6 +267,10 @@ def _summary(services: Services) -> dict:
     state = st.state
     started = st.started_at if state != "idle" else meta.get("started_at")
     drive = _drive_info(cfg)
+    try:
+        recycle_bin, recycle_bin_error = asdict(services.bin.status(drive["root"])), None
+    except RecycleBinError as exc:
+        recycle_bin, recycle_bin_error = None, str(exc)
     return {
         "drive": drive,
         "scan": {
@@ -204,7 +285,8 @@ def _summary(services: Services) -> dict:
         "threshold_bytes": meta.get("threshold_bytes", cfg.threshold_bytes),
         "big_files": {"count": sum(t["count"] for t in types), "bytes": sum(t["bytes"] for t in types)},
         "reclaimable_bytes": reclaimable,
-        "recycle_bin": asdict(services.bin.status(drive["root"])),
+        "recycle_bin": recycle_bin,
+        "recycle_bin_error": recycle_bin_error,
         "types": types,
         "quick_wins": wins,
     }
