@@ -48,6 +48,16 @@ def _attributes(entry: os.DirEntry, st: os.stat_result) -> int:
     return getattr(st, "st_file_attributes", 0)
 
 
+def is_link(attrs: int, st: os.stat_result) -> bool:
+    """Junction or symlink: never followed, never counted."""
+    return bool(attrs & _ATTR_REPARSE) and getattr(st, "st_reparse_tag", 0) in SKIPPED_REPARSE_TAGS
+
+
+def is_cloud_only(attrs: int) -> bool:
+    """Cloud-only placeholder: uses no disk space and reading it downloads it; never counted."""
+    return bool(attrs & CLOUD_ATTRS)
+
+
 def scan(roots: Sequence[str], rules: Rules, threshold_bytes: int, store_path: Path,
          progress: Callable[[ScanProgress], None], cancel: threading.Event, now: float) -> Store:
     store = Store.create(store_path)
@@ -102,14 +112,14 @@ def scan(roots: Sequence[str], rules: Rules, threshold_bytes: int, store_path: P
                 continue
             attrs = _attributes(entry, st)
             is_dir = bool(attrs & 0x10) if attrs else entry.is_dir(follow_symlinks=False)
-            if attrs & _ATTR_REPARSE and getattr(st, "st_reparse_tag", 0) in SKIPPED_REPARSE_TAGS:
+            if is_link(attrs, st):
                 continue
             plain = ntpath.join(d.plain, entry.name)
             if is_dir:
                 dirs.append(_Dir(plain, idx))
                 subdirs.append(len(dirs) - 1)
                 continue
-            if attrs & CLOUD_ATTRS:
+            if is_cloud_only(attrs):
                 continue
             size = st.st_size
             d.size += size

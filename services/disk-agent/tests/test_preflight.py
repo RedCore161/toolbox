@@ -171,3 +171,70 @@ def test_no_scan_means_not_found(tree):
     with pytest.raises(PreflightError) as exc:
         preflight_common(tree.ctx, [a])
     assert problems(exc) == {(a, NOT_FOUND)}
+
+
+def _set_offline(path: str) -> None:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    k32.GetFileAttributesW.restype = wintypes.DWORD
+    k32.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    k32.SetFileAttributesW.restype = wintypes.BOOL
+    assert k32.SetFileAttributesW(path, k32.GetFileAttributesW(path) | 0x1000)  # OFFLINE: cloud-only
+
+
+def _junction(link, target) -> None:
+    import _winapi
+    _winapi.CreateJunction(str(target), str(link))
+
+
+def test_grown_folder_is_measured_on_disk(tree):
+    tree.write("proj/a.bin", 100)
+    folder = str(tree.root / "proj")
+    tree.scan()
+    tree.write("proj/grown.bin", 5000)  # after the scan: the stored folder size is stale
+    tree.services.bin.bin_status = BinStatus(0, 0, 3000, False)
+    with pytest.raises(PreflightError) as exc:
+        PREFLIGHT["recycle"](tree.ctx, [folder], None)
+    assert problems(exc) == {
+        (folder, "bigger than the whole Recycle Bin (0.0 GB); use Zip & replace or Move instead")}
+    tree.services.bin.bin_status = BinStatus(8000, 1, 10000, False)  # 2000 free
+    with pytest.raises(PreflightError) as exc:
+        PREFLIGHT["recycle"](tree.ctx, [folder], None)
+    assert problems(exc) == {("", "doesn't fit in the Recycle Bin: 0.0 GB free of 0.0 GB; empty it first")}
+
+
+def test_link_or_cloud_only_top_level_is_changed(tree, tmp_path):
+    tree.write("data/a.bin", 100)
+    cloud = tree.write("cloud.bin", 100)
+    tree.scan()
+    folder = tree.root / "data"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "x.bin").write_bytes(b"x" * 100)
+    for f in folder.iterdir():
+        f.unlink()
+    folder.rmdir()
+    _junction(folder, outside)  # the scanned folder was replaced by a junction
+    _set_offline(cloud)  # the file went cloud-only (OneDrive "free up space")
+    with pytest.raises(PreflightError) as exc:
+        preflight_common(tree.ctx, [str(folder), cloud])
+    assert problems(exc) == {(str(folder), CHANGED), (cloud, CHANGED)}
+
+
+def test_folder_walk_skips_links_and_cloud_only(tree, tmp_path):
+    tree.write("proj/a.bin", 100)
+    offline = tree.write("proj/placeholder.bin", 5000)
+    _set_offline(offline)  # cloud-only: the scan does not count it either
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    big = outside / "big.bin"
+    big.write_bytes(b"x" * 5000)
+    _junction(tree.root / "proj" / "link", outside)
+    folder = str(tree.root / "proj")
+    tree.scan()
+    tree.services.bin.bin_status = BinStatus(0, 0, 1000, False)
+    close = _open_exclusive(str(big))  # locked, but behind a junction: not part of the folder
+    try:
+        assert PREFLIGHT["recycle"](tree.ctx, [folder], None) == [folder]
+    finally:
+        close()

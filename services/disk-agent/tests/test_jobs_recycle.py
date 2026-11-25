@@ -223,3 +223,74 @@ def test_windows_bin_empty_of_an_empty_bin_is_ok(monkeypatch):
     monkeypatch.setattr(WindowsRecycleBin, "status", lambda self, drive: BinStatus(10, 1, 100, False))
     with pytest.raises(RecycleBinError, match="0x8000FFFF"):
         WindowsRecycleBin().empty("C:\\")
+
+
+def test_grown_folder_is_never_sent(tree):
+    from diskagent.jobs import PreflightError
+    from diskagent.recyclebin import BinStatus
+
+    tree.write("proj/a.bin", 100)
+    folder = str(tree.root / "proj")
+    tree.scan()
+    tree.write("proj/grown.bin", 5000)
+    svc = tree.services
+    svc.bin.bin_status = BinStatus(8000, 1, 10000, False)
+    with pytest.raises(PreflightError):
+        svc.jobs.submit("recycle", [folder])
+    assert not any(c[0] == "send" for c in svc.bin.calls)
+
+
+def test_total_bytes_uses_the_size_on_disk(tree):
+    tree.write("proj/a.bin", 100)
+    folder = str(tree.root / "proj")
+    tree.scan()
+    tree.write("proj/grown.bin", 400)
+    job = tree.services.jobs.submit("recycle", [folder])
+    assert job.total_bytes == 500
+    job = wait_finished(tree.services, job.id)
+    assert job.results[0].before == 500 and job.done_bytes == 500
+
+
+def test_item_refused_when_the_bin_fills_mid_job(tree):
+    from dataclasses import replace
+
+    from diskagent.recyclebin import BinStatus
+
+    a = tree.write("a.bin", 3000)
+    b = tree.write("b.bin", 3000)
+    tree.scan()
+    svc = tree.services
+    fake = svc.bin
+    fake.bin_status = BinStatus(0, 0, 10000, False)
+    real_send = fake.send
+
+    def send_and_fill(path):
+        real_send(path)
+        fake.bin_status = replace(fake.bin_status, bytes=fake.bin_status.bytes + 8000)  # 2000 left
+
+    fake.send = send_and_fill
+    job = wait_finished(svc, svc.jobs.submit("recycle", [a, b]).id)
+    assert [(r.path, r.ok) for r in job.results] == [(a, True), (b, False)]
+    assert job.results[1].error.startswith("doesn't fit in the Recycle Bin:")
+    assert ("send", b) not in fake.calls
+    assert job.state == "done"
+
+
+def test_item_refused_when_it_grew_mid_job(tree):
+    from diskagent.recyclebin import BinStatus
+
+    a = tree.write("a.bin", 100)
+    tree.write("proj/x.bin", 100)
+    folder = str(tree.root / "proj")
+    tree.scan()
+    svc = tree.services
+    svc.bin.bin_status = BinStatus(0, 0, 3000, False)
+    blocker = BlockingSend(svc.bin)
+    job = svc.jobs.submit("recycle", [a, folder])
+    assert blocker.started.wait(10)
+    tree.write("proj/grown.bin", 5000)  # grows while the first item is being sent
+    blocker.release.set()
+    job = wait_finished(svc, job.id)
+    assert [(r.path, r.ok) for r in job.results] == [(a, True), (folder, False)]
+    assert job.results[1].error.startswith("bigger than the whole Recycle Bin")
+    assert ("send", folder) not in svc.bin.calls

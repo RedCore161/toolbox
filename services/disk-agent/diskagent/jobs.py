@@ -8,10 +8,13 @@ Adding an action (Tasks 7/8):
     ACTIONS["zip"] = zip_item    # (ctx, job, path, on_bytes, cancel) -> ItemResult
     PREFLIGHT["zip"] = lambda ctx, paths, destination: collect(ctx, paths, preflight_zip)
 
-`collect` refuses while a scan runs, reduces the selection to top-level paths, runs `preflight_common`
-plus the given checks (each `check(ctx, top_level_paths)`, raising PreflightError) and raises one
-PreflightError with every problem found; otherwise it returns the top-level paths. A check that needs the
-destination is wrapped: `collect(ctx, paths, lambda c, top: preflight_move(c, top, destination))`.
+`collect` refuses while a scan runs, reduces the selection to top-level paths, runs the common checks
+plus the given ones (each `check(ctx, top_level_paths, sizes)`, raising PreflightError) and raises one
+PreflightError with every problem found; otherwise it returns the top-level paths. `sizes` maps each
+top-level path to max(size in the scan store, size measured on disk now) -- never trust the scan alone
+for space checks, things grow. A check that needs the destination is wrapped:
+`collect(ctx, paths, lambda c, top, sizes: preflight_move(c, top, destination, sizes))`.
+`measure_sizes(ctx, paths)` gives the same sizes outside a preflight (e.g. right before an item runs).
 
 An action handles one top-level path. It reports progress within the item via `on_bytes(bytes_done)`,
 should stop early when `cancel` is set, and may raise (the item is then recorded as failed with the
@@ -36,8 +39,8 @@ from . import winapi
 from .classify import Rules, file_type
 from .config import Config
 from .paths import extended, is_within, norm, top_level_only
-from .recyclebin import RecycleBin, RecycleBinError
-from .scanner import CLOUD_ATTRS
+from .recyclebin import BinStatus, RecycleBin, RecycleBinError
+from .scanner import is_cloud_only, is_link
 from .store import FileRow, FolderRow, History, HistoryEntry, Store
 
 NOT_FOUND = "not found, rescan first"
@@ -48,6 +51,7 @@ NUKE_ON_DELETE = "the Recycle Bin is set to delete files immediately"
 MTIME_SLACK = 2.0  # FAT and network shares round timestamps
 JOBS_KEPT = 50
 _GB = 1024 ** 3
+_ATTR_DIRECTORY = 0x10
 
 
 @dataclass
@@ -120,8 +124,19 @@ def _refuse_while_scanning(ctx: Context) -> None:
         raise PreflightError([Problem("", SCAN_RUNNING)])
 
 
-def _folder_has_locked_file(folder: str) -> bool:
-    """Walk the folder (long-path safe, no links, no cloud-only files) until a locked file is found."""
+def _attrs(st: os.stat_result) -> int:
+    return getattr(st, "st_file_attributes", 0)
+
+
+def _is_dir(st: os.stat_result) -> bool:
+    attrs = _attrs(st)
+    return bool(attrs & _ATTR_DIRECTORY) if attrs else stat.S_ISDIR(st.st_mode)
+
+
+def _walk(folder: str, check_locks: bool) -> tuple[int, bool]:
+    """(bytes, a file is locked) for a folder, counted like the scanner does it: long-path safe,
+    junctions and symlinks not followed, cloud-only files skipped. Stops at the first locked file."""
+    total = 0
     stack = [extended(folder)]
     while stack:
         try:
@@ -131,45 +146,69 @@ def _folder_has_locked_file(folder: str) -> bool:
         with it:
             for entry in it:
                 try:
-                    if entry.is_symlink() or entry.is_junction():
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
-                        continue
-                    attrs = entry.stat(follow_symlinks=False).st_file_attributes
+                    st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if not attrs & CLOUD_ATTRS and winapi.is_locked(entry.path):
-                    return True
-    return False
+                attrs = _attrs(st)
+                if is_link(attrs, st):
+                    continue
+                if _is_dir(st):
+                    stack.append(entry.path)
+                    continue
+                if is_cloud_only(attrs):
+                    continue
+                total += st.st_size
+                if check_locks and winapi.is_locked(entry.path):
+                    return total, True
+    return total, False
 
 
-def _item_problem(ctx: Context, path: str, row: FileRow | FolderRow | None, scanned: bool) -> str | None:
+def _disk_size(path: str) -> int:
+    """Bytes of the item on disk now, as the scanner would count them (0 if missing, a link or cloud-only)."""
     try:
         st = os.stat(extended(path), follow_symlinks=False)
     except (OSError, ValueError):
-        return NOT_FOUND
+        return 0
+    attrs = _attrs(st)
+    if is_link(attrs, st):
+        return 0
+    if _is_dir(st):
+        return _walk(path, check_locks=False)[0]
+    return 0 if is_cloud_only(attrs) else st.st_size
+
+
+def measure_sizes(ctx: Context, items: list[str]) -> dict[str, int]:
+    """max(size in the scan store, size on disk now) for each path: grown items are never underestimated."""
+    stored = stored_sizes(ctx, items)
+    return {p: max(stored[p], _disk_size(p)) for p in items}
+
+
+def _item_check(ctx: Context, path: str, row: FileRow | FolderRow | None, scanned: bool) -> tuple[str | None, int]:
+    """(problem or None, bytes measured on disk)."""
+    try:
+        st = os.stat(extended(path), follow_symlinks=False)
+    except (OSError, ValueError):
+        return NOT_FOUND, 0
     if not scanned:
-        return NOT_FOUND
-    is_dir = stat.S_ISDIR(st.st_mode)
+        return NOT_FOUND, 0
+    attrs, is_dir = _attrs(st), _is_dir(st)
+    if is_link(attrs, st) or (not is_dir and is_cloud_only(attrs)):
+        return CHANGED, 0  # the scan never lists these, so the item was replaced since
     if row is None or isinstance(row, FolderRow) != is_dir:
-        return CHANGED
+        return CHANGED, 0
     if not is_dir and (st.st_size != row.size or abs(st.st_mtime - row.mtime) > MTIME_SLACK):
-        return CHANGED
+        return CHANGED, st.st_size
     safety = ctx.rules.classify_folder(path) if is_dir else ctx.rules.classify_file(path, st.st_mtime, ctx.now())
     if safety.tag == "keep":
-        return f"protected: {safety.reason}"
+        return f"protected: {safety.reason}", 0
     if row.safety == "keep":
-        return f"protected: {row.reason}"
-    if _folder_has_locked_file(path) if is_dir else winapi.is_locked(path):
-        return IN_USE
-    return None
+        return f"protected: {row.reason}", 0
+    size, locked = _walk(path, check_locks=True) if is_dir else (st.st_size, winapi.is_locked(path))
+    return (IN_USE if locked else None), size
 
 
-def preflight_common(ctx: Context, paths: list[str]) -> list[str]:
-    """Checks every action needs. Returns the top-level paths or raises PreflightError (all problems)."""
-    _refuse_while_scanning(ctx)
-    top = top_level_only(list(paths))
+def _inspect(ctx: Context, top: list[str]) -> tuple[list[Problem], dict[str, int]]:
+    """Common problems of the top-level paths and their sizes (max of stored and measured)."""
     store = ctx.store()
     if store is None:
         rows: dict[str, FileRow | FolderRow | None] = {p: None for p in top}
@@ -178,11 +217,21 @@ def preflight_common(ctx: Context, paths: list[str]) -> list[str]:
             rows = {p: store.lookup(p) for p in top}
         finally:
             store.close()  # the disk checks below may take a while; don't hold the scan store
-    problems = []
+    problems, sizes = [], {}
     for p in top:
-        reason = _item_problem(ctx, p, rows[p], store is not None)
+        reason, measured = _item_check(ctx, p, rows[p], store is not None)
+        row = rows[p]
+        sizes[p] = max(row.size if row is not None else 0, measured)
         if reason:
             problems.append(Problem(p, reason))
+    return problems, sizes
+
+
+def preflight_common(ctx: Context, paths: list[str]) -> list[str]:
+    """Checks every action needs. Returns the top-level paths or raises PreflightError (all problems)."""
+    _refuse_while_scanning(ctx)
+    top = top_level_only(list(paths))
+    problems, _ = _inspect(ctx, top)
     if problems:
         raise PreflightError(problems)
     return top
@@ -196,19 +245,38 @@ def _drive_root(path: str) -> str:
     return ntpath.splitdrive(norm(path))[0] + "\\"
 
 
-def preflight_recycle(ctx: Context, paths: list[str]) -> None:
-    """The bin must exist, keep what it gets, and hold every item without evicting older ones."""
+def _bigger_than_bin(status: BinStatus) -> str:
+    return f"bigger than the whole Recycle Bin ({_gb(status.capacity)} GB); use Zip & replace or Move instead"
+
+
+def _no_room(status: BinStatus) -> str:
+    free = max(0, status.capacity - status.bytes)
+    return f"doesn't fit in the Recycle Bin: {_gb(free)} GB free of {_gb(status.capacity)} GB; empty it first"
+
+
+def _bin_status(ctx: Context, root: str) -> BinStatus:
+    try:
+        return ctx.bin.status(root)
+    except RecycleBinError as exc:
+        raise RecycleBinError(f"the Recycle Bin can't be checked right now: {exc}") from exc
+
+
+def preflight_recycle(ctx: Context, paths: list[str], sizes: dict[str, int] | None = None) -> None:
+    """The bin must exist, keep what it gets, and hold every item without evicting older ones.
+
+    `sizes` (from `collect`) must not be smaller than what is on disk; measured here when not given."""
     top = top_level_only(list(paths))
-    sizes = stored_sizes(ctx, top)
+    if sizes is None or any(p not in sizes for p in top):
+        sizes = measure_sizes(ctx, top)
     by_drive: dict[str, list[str]] = {}
     for p in top:
         by_drive.setdefault(_drive_root(p), []).append(p)
     problems: list[Problem] = []
     for root, items in by_drive.items():
         try:
-            status = ctx.bin.status(root)
+            status = _bin_status(ctx, root)
         except RecycleBinError as exc:
-            problems.append(Problem("", f"the Recycle Bin can't be checked right now: {exc}"))
+            problems.append(Problem("", str(exc)))
             continue
         if status.nuke_on_delete:
             problems += [Problem(p, NUKE_ON_DELETE) for p in items]
@@ -216,26 +284,26 @@ def preflight_recycle(ctx: Context, paths: list[str]) -> None:
         fitting = 0
         for p in items:
             if sizes[p] > status.capacity:
-                problems.append(Problem(p, f"bigger than the whole Recycle Bin ({_gb(status.capacity)} GB);"
-                                           " use Zip & replace or Move instead"))
+                problems.append(Problem(p, _bigger_than_bin(status)))
             else:
                 fitting += sizes[p]
-        free = max(0, status.capacity - status.bytes)
-        if fitting > free:
-            problems.append(Problem("", f"doesn't fit in the Recycle Bin: {_gb(free)} GB free of"
-                                        f" {_gb(status.capacity)} GB; empty it first"))
+        if fitting > max(0, status.capacity - status.bytes):
+            problems.append(Problem("", _no_room(status)))
     if problems:
         raise PreflightError(problems)
 
 
-def collect(ctx: Context, paths: list[str], *checks: Callable[[Context, list[str]], object]) -> list[str]:
-    """preflight_common plus an action's own checks; one PreflightError listing every problem."""
+Check = Callable[[Context, list[str], dict[str, int]], object]
+
+
+def collect(ctx: Context, paths: list[str], *checks: Check) -> list[str]:
+    """The common checks plus an action's own; one PreflightError listing every problem."""
     _refuse_while_scanning(ctx)
     top = top_level_only(list(paths))
-    problems: list[Problem] = []
-    for check in (preflight_common, *checks):
+    problems, sizes = _inspect(ctx, top)
+    for check in checks:
         try:
-            check(ctx, top)
+            check(ctx, top, sizes)
         except PreflightError as exc:
             problems += [p for p in exc.problems if p not in problems]
     if problems:
@@ -248,11 +316,24 @@ def _preflight_recycle_job(ctx: Context, paths: list[str], destination: str | No
 
 
 # ---- actions ----------------------------------------------------------------
+class ItemRefused(Exception):
+    """An item that passed preflight can't be done safely right now; the reason is the message."""
+
+
 def recycle_item(ctx: Context, job: Job, path: str, on_bytes: Callable[[int], None], cancel: Event) -> ItemResult:
-    before = stored_sizes(ctx, [path])[path]
+    # Re-check right before sending: the item may have grown and earlier items have filled the bin.
+    # Windows would otherwise silently delete an item that doesn't fit, or evict older bin items.
+    size = measure_sizes(ctx, [path])[path]
+    status = _bin_status(ctx, _drive_root(path))
+    if status.nuke_on_delete:
+        raise ItemRefused(NUKE_ON_DELETE)
+    if size > status.capacity:
+        raise ItemRefused(_bigger_than_bin(status))
+    if size > max(0, status.capacity - status.bytes):
+        raise ItemRefused(_no_room(status))
     ctx.bin.send(path)
-    on_bytes(before)
-    return ItemResult(path, True, None, before, None, None)
+    on_bytes(size)
+    return ItemResult(path, True, None, size, None, None)
 
 
 ACTIONS: dict[str, Callable[[Context, Job, str, Callable[[int], None], Event], ItemResult]] = {
@@ -290,7 +371,7 @@ class JobRunner:
             self._report()
         try:
             top = PREFLIGHT[action](self.ctx, paths, destination)
-            sizes = stored_sizes(self.ctx, top)
+            sizes = measure_sizes(self.ctx, top)
             job = Job(uuid.uuid4().hex, action, top, destination, "queued", 0, sum(sizes.values()), "", [],
                       self.ctx.now(), None)  # type: ignore[arg-type]
             with self._lock:
