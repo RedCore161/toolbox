@@ -35,10 +35,18 @@ services:
       SERVICE_START_TIMEOUT: ${SERVICE_START_TIMEOUT:-300}
       AUDIO_FETCH_MAX_DURATION: ${AUDIO_FETCH_MAX_DURATION:-1800}
       AUDIO_FETCH_MAX_MB: ${AUDIO_FETCH_MAX_MB:-300}
+      # Disk cleanup agent on the Windows host. Cleanup actions are only accepted on the second port,
+      # which is published on 127.0.0.1 only.
+      DISK_AGENT_URL: ${DISK_AGENT_URL:-http://host.docker.internal:8765}
+      DISK_AGENT_TOKEN: ${DISK_AGENT_TOKEN:-}
+      DISK_LOCAL_PORT: ${DISK_LOCAL_PORT:-8001}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - media:/app/media
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+      - "127.0.0.1:${DISK_LOCAL_PORT:-8001}:8001"
     depends_on:
       db:
         condition: service_healthy

@@ -17,7 +17,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from . import clients, containers, downloads, imaging, transcode
+from . import clients, containers, disk, downloads, imaging, transcode
 from .models import AudioJob, ImageJob, Snippet, Transcription
 from .serializers import (
     AnalyzeInput,
@@ -85,6 +85,7 @@ class HealthView(APIView):
             "stems": _service_health("stems"),
             "voice": _service_health("voice"),
             "vault": clients.health(settings.VAULT_URL),
+            "disk": clients.health(settings.DISK_AGENT_URL),
         })
 
 
@@ -400,3 +401,59 @@ class SnippetViewSet(viewsets.ViewSet):
             ])
         return Response({"imported": len(new), "skipped": len(parsed.validated_data) - len(new)},
                         status=status.HTTP_201_CREATED)
+
+
+# --- disk cleanup ---------------------------------------------------------------
+
+
+class DiskView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response["Cache-Control"] = "no-store"
+        return response
+
+
+class DiskStatusView(DiskView):
+    """GET -> whether this request may run cleanup actions (only on the local-only port) and the agent's health."""
+
+    def get(self, request):
+        return Response({"can_act": disk.is_local_request(request),
+                         "local_url": f"http://localhost:{settings.DISK_LOCAL_PORT}/",
+                         "agent": clients.health(settings.DISK_AGENT_URL)})
+
+
+class DiskProxyView(DiskView):
+    """/api/disk/<path>: forwards the routes in disk.ROUTES to the agent, status code and JSON unchanged."""
+
+    def _forward(self, request, sub):
+        route = disk.match_route(request.method, sub)
+        if route is None:
+            raise NotFound()
+        local_only, timeout = route
+        if local_only and not disk.is_local_request(request):
+            return Response({"detail": f"Cleanup actions only work on the PC itself. "
+                                       f"Open http://localhost:{settings.DISK_LOCAL_PORT}/ there."},
+                            status=status.HTTP_403_FORBIDDEN)
+        body = request.data if request.method == "POST" and request.content_type == "application/json" else None
+        resp = disk.agent(request.method, "/" + sub.rstrip("/"), params=dict(request.query_params.lists()), json=body,
+                          timeout=timeout)
+        if resp.status_code == 204:
+            return Response(status=204)
+        try:
+            data = resp.json()
+        except ValueError:
+            if not resp.text:
+                return Response(status=resp.status_code)
+            data = {"detail": resp.text}
+        return Response(data, status=resp.status_code)
+
+    def get(self, request, sub):
+        return self._forward(request, sub)
+
+    def post(self, request, sub):
+        return self._forward(request, sub)
+
+    def http_method_not_allowed(self, request, *args, **kwargs):
+        raise NotFound()

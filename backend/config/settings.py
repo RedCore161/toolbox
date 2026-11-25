@@ -103,3 +103,10 @@ AUDIO_FETCH_MAX_DURATION = int(os.environ.get("AUDIO_FETCH_MAX_DURATION", 1800))
 AUDIO_FETCH_MAX_MB = int(os.environ.get("AUDIO_FETCH_MAX_MB", 300))
 # How long a request waits for a stopped service to boot (vision loads several GB of weights).
 SERVICE_START_TIMEOUT = int(os.environ.get("SERVICE_START_TIMEOUT", 300))
+
+# Disk cleanup: the agent runs natively on Windows. Cleanup actions are only accepted on a second gunicorn
+# port (DISK_LOCAL_INTERNAL_PORT in the container), which compose publishes on 127.0.0.1 only (DISK_LOCAL_PORT).
+DISK_AGENT_URL = os.environ.get("DISK_AGENT_URL", "http://host.docker.internal:8765")
+DISK_AGENT_TOKEN = os.environ.get("DISK_AGENT_TOKEN", "")
+DISK_LOCAL_PORT = int(os.environ.get("DISK_LOCAL_PORT", 8001))
+DISK_LOCAL_INTERNAL_PORT = 8001
