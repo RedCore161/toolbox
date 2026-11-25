@@ -225,6 +225,50 @@ def test_windows_bin_empty_of_an_empty_bin_is_ok(monkeypatch):
         WindowsRecycleBin().empty("C:\\")
 
 
+POLICY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+BITBUCKET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}"
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    """WindowsRecycleBin.status() on C:\\ with an empty bin and a fake registry: {(hive, key, name): value}."""
+    from types import SimpleNamespace
+
+    from diskagent import recyclebin
+
+    values = {}
+    monkeypatch.setattr(recyclebin, "_reg_dword", lambda hive, key, name: values.get((hive, key, name)))
+    monkeypatch.setattr(recyclebin, "_require_fixed_drive", lambda root: None)
+    monkeypatch.setattr(recyclebin.winapi, "volume_guid", lambda root: "{guid}")
+    monkeypatch.setattr(recyclebin, "_shell32", SimpleNamespace(SHQueryRecycleBinW=lambda root, info: 0))
+    return values
+
+
+@pytest.mark.parametrize("hive_name", ["HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"])
+def test_no_recycle_files_policy_counts_as_nuke_on_delete(registry, hive_name):
+    import winreg
+
+    from diskagent.recyclebin import WindowsRecycleBin
+
+    hive = getattr(winreg, hive_name)
+    registry[(winreg.HKEY_CURRENT_USER, BITBUCKET_KEY, "MaxCapacity")] = 1000
+    status = WindowsRecycleBin().status("C:\\")
+    assert (status.capacity, status.nuke_on_delete) == (1000 * 1024 ** 2, False)
+    registry[(hive, POLICY_KEY, "NoRecycleFiles")] = 0
+    assert WindowsRecycleBin().status("C:\\").nuke_on_delete is False
+    registry[(hive, POLICY_KEY, "NoRecycleFiles")] = 1
+    assert WindowsRecycleBin().status("C:\\").nuke_on_delete is True
+
+
+def test_nuke_on_delete_setting_still_counts(registry):
+    import winreg
+
+    from diskagent.recyclebin import WindowsRecycleBin
+
+    registry[(winreg.HKEY_CURRENT_USER, BITBUCKET_KEY, "NukeOnDelete")] = 1
+    assert WindowsRecycleBin().status("C:\\").nuke_on_delete is True
+
+
 def test_grown_folder_is_never_sent(tree, no_bin_margin):
     from diskagent.jobs import PreflightError
     from diskagent.recyclebin import BinStatus

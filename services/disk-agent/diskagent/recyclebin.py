@@ -13,6 +13,7 @@ from send2trash import send2trash
 from diskagent import winapi
 
 _BITBUCKET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume"
+_POLICY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
 _DEFAULT_CAPACITY_SHARE = 0.05
 
 
@@ -64,23 +65,32 @@ def _require_fixed_drive(root: str) -> None:
         raise RecycleBinError(f"{root} has no Recycle Bin (not a local fixed drive)")
 
 
+def _reg_dword(hive: int, subkey: str, name: str) -> int | None:
+    """A registry value as an int, or None if the key or value is missing or not a number."""
+    import winreg
+    try:
+        with winreg.OpenKey(hive, subkey) as key:
+            return int(winreg.QueryValueEx(key, name)[0])
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _bin_settings(root: str) -> tuple[int | None, bool]:
     """(MaxCapacity in MB or None, NukeOnDelete) from HKCU; missing key/values -> (None, False)."""
     import winreg
     guid = winapi.volume_guid(root)
     if not guid:
         return None, False
-    try:
-        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _BITBUCKET_KEY + "\\" + guid)
-    except OSError:
-        return None, False
-    with key:
-        def value(name: str):
-            try:
-                return int(winreg.QueryValueEx(key, name)[0])
-            except (OSError, ValueError, TypeError):
-                return None
-        return value("MaxCapacity"), bool(value("NukeOnDelete") or 0)
+    key = _BITBUCKET_KEY + "\\" + guid
+    return (_reg_dword(winreg.HKEY_CURRENT_USER, key, "MaxCapacity"),
+            bool(_reg_dword(winreg.HKEY_CURRENT_USER, key, "NukeOnDelete") or 0))
+
+
+def _policy_no_recycle() -> bool:
+    """Group policy "Do not move deleted files to the Recycle Bin" (user or machine): deletes immediately."""
+    import winreg
+    return any(_reg_dword(hive, _POLICY_KEY, "NoRecycleFiles") == 1
+               for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE))
 
 
 class WindowsRecycleBin:
@@ -95,6 +105,7 @@ class WindowsRecycleBin:
             raise RecycleBinError(f"SHQueryRecycleBinW failed for {root} (HRESULT 0x{hr & 0xFFFFFFFF:08X})")
         used, count = max(0, info.i64Size), max(0, info.i64NumItems)
         max_mb, nuke = _bin_settings(root)
+        nuke = nuke or _policy_no_recycle()
         if max_mb is not None and max_mb > 0:
             capacity = max_mb * 1024 ** 2
         else:
