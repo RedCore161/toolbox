@@ -2,8 +2,10 @@
 
 Importing this module registers the "zip" action and its preflight in jobs.ACTIONS / jobs.PREFLIGHT
 (api.py imports it). The original is deleted only after the zip was written completely as
-`<target>.partial`, re-read from disk, matched the source entry by entry and was renamed to its final
-name. Folders are walked like the scanner walks them, but an item that contains junctions, symlinks
+`<target>.partial`, re-read from disk, matched the manifest of what was zipped (and the source, walked
+again last, still matched the manifest), and was renamed to its final name. Even then only the manifest
+is deleted: files that are unchanged, then folders that are empty, so anything new or edited survives.
+Folders are walked like the scanner walks them, but an item that contains junctions, symlinks
 or cloud-only files is refused: those can't go into the zip, and deleting the original would lose them.
 """
 from __future__ import annotations
@@ -67,7 +69,10 @@ class _Entry:
 
 
 @dataclass
-class _Tree:
+class Manifest:
+    """What a walk found, and -- returned by create_zip -- exactly what went into the zip: each file with
+    the stat it had when it was read. Verify and the delete of the original are checked against it."""
+
     files: list[_Entry] = field(default_factory=list)
     dirs: list[_Entry] = field(default_factory=list)
     unsafe: list[str] = field(default_factory=list)  # links and cloud-only files: never followed or read
@@ -92,13 +97,13 @@ def _unsafe(st: os.stat_result) -> bool:
     return is_link(attrs, st) or (not _is_dir(st) and is_cloud_only(attrs))
 
 
-def _walk(path: str, strict: bool) -> _Tree:
+def _walk(path: str, strict: bool) -> Manifest:
     """Everything a zip of `path` holds. Links are not followed and cloud-only files not read; both are
     listed in `unsafe`. `strict` raises on unreadable entries instead of skipping them."""
     top = extended(path)
     st = os.stat(top, follow_symlinks=False)
     name = ntpath.basename(norm(path))
-    tree = _Tree()
+    tree = Manifest()
     if _unsafe(st):
         tree.unsafe.append(path)
     elif not _is_dir(st):
@@ -152,7 +157,7 @@ def _ratio(path: str, size: int, sample: int) -> float:
     return packed / raw if raw else 1.0
 
 
-def _estimate(path: str, tree: _Tree, sample: int) -> Estimate:
+def _estimate(path: str, tree: Manifest, sample: int) -> Estimate:
     files = sorted(tree.files, key=lambda e: e.st.st_size, reverse=True)
     sampled, rest = files[:SAMPLED_FILES], files[SAMPLED_FILES:]
     sampled_raw = sum(e.st.st_size for e in sampled)
@@ -296,13 +301,14 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
-def create_zip(src: str, zip_path: str, progress: Callable[[int], None], cancel: Event) -> None:
-    """Write `src` into a new zip at `zip_path` (Deflate level 6, ZIP64, mtimes and empty folders kept).
+def create_zip(src: str, zip_path: str, progress: Callable[[int], None], cancel: Event) -> Manifest:
+    """Write `src` into a new zip at `zip_path` (Deflate level 6, ZIP64, mtimes and empty folders kept)
+    and return the manifest of what went in.
 
     `progress(bytes_read)`; stops when `cancel` is set. On any failure the zip is removed again.
     Raises ItemRefused if `src` contains links or cloud-only files."""
-    tree = _walk(src, strict=True)
-    if tree.unsafe:
+    manifest = _walk(src, strict=True)
+    if manifest.unsafe:
         raise ItemRefused(HAS_LINKS)
     done = 0
     # "x": fails if the name exists, so the cleanup below only ever removes a file this call created.
@@ -310,9 +316,9 @@ def create_zip(src: str, zip_path: str, progress: Callable[[int], None], cancel:
                          compresslevel=COMPRESS_LEVEL)
     try:
         with zf:
-            for d in tree.dirs:
+            for d in manifest.dirs:
                 zf.mkdir(_info(d, is_dir=True))
-            for e in tree.files:
+            for e in manifest.files:
                 if cancel.is_set():
                     raise _Cancelled()
                 read = 0
@@ -324,20 +330,32 @@ def create_zip(src: str, zip_path: str, progress: Callable[[int], None], cancel:
                         read += len(chunk)
                         progress(done + read)
                 done += read
-                now = os.stat(e.path, follow_symlinks=False)
-                if read != e.st.st_size or (now.st_size, now.st_mtime_ns) != (e.st.st_size, e.st.st_mtime_ns):
+                if read != e.st.st_size or not _unchanged(e):
                     raise OSError(f"changed while zipping: {e.arcname}")
     except BaseException:
         _remove_quietly(zip_path)
         raise
+    return manifest
 
 
-def verify_zip(src: str, zip_path: str) -> None:
-    """Re-open the zip from disk: every CRC must check out, and its (name, size) entries must equal the source's."""
-    tree = _walk(src, strict=True)
-    if tree.unsafe:
-        raise VerifyError(HAS_LINKS)
-    expected = {(e.arcname, e.st.st_size) for e in tree.files} | {(d.arcname, 0) for d in tree.dirs}
+def _unchanged(e: _Entry) -> bool:
+    """The file is still the one in the manifest: same size and mtime, not replaced by a folder or link."""
+    try:
+        st = os.stat(e.path, follow_symlinks=False)
+    except OSError:
+        return False
+    return not _unsafe(st) and not _is_dir(st) and (st.st_size, st.st_mtime_ns) == (e.st.st_size, e.st.st_mtime_ns)
+
+
+def _fingerprint(m: Manifest) -> set[tuple[str, int, int]]:
+    return {(e.arcname, e.st.st_size, e.st.st_mtime_ns) for e in m.files} | {(d.arcname, -1, -1) for d in m.dirs}
+
+
+def verify_zip(src: str, zip_path: str, manifest: Manifest) -> None:
+    """Re-open the zip from disk: every CRC must check out and its (name, size) entries must equal the
+    manifest's. Then -- last, so the check covers the whole verify -- walk the source again: any file
+    added, removed or changed (size or mtime) since it was zipped fails the verify."""
+    expected = {(e.arcname, e.st.st_size) for e in manifest.files} | {(d.arcname, 0) for d in manifest.dirs}
     try:
         with zipfile.ZipFile(extended(zip_path)) as zf:
             bad = zf.testzip()
@@ -348,6 +366,14 @@ def verify_zip(src: str, zip_path: str) -> None:
         raise VerifyError(f"the zip is damaged: {bad}")
     if len(found) != len(expected) or set(found) != expected:
         raise VerifyError("the zip doesn't match the original")
+    try:
+        now = _walk(src, strict=True)
+    except OSError as exc:
+        raise VerifyError(f"the original can't be read again: {exc}") from exc
+    if now.unsafe:
+        raise VerifyError(HAS_LINKS)
+    if _fingerprint(now) != _fingerprint(manifest):
+        raise VerifyError("the original changed while it was being zipped")
 
 
 # ---- deleting the original --------------------------------------------------
@@ -358,15 +384,50 @@ def _clear_readonly_and_retry(func: Callable[[str], object], path: str, exc: Bas
     func(path)
 
 
-def _delete_original(path: str) -> None:
-    p = extended(path)
-    if _is_dir(os.stat(p, follow_symlinks=False)):
-        shutil.rmtree(p, onexc=_clear_readonly_and_retry)
-        return
+def _remove(func: Callable[[str], object], path: str) -> None:
     try:
-        os.remove(p)
+        func(path)
     except PermissionError as exc:
-        _clear_readonly_and_retry(os.remove, p, exc)
+        _clear_readonly_and_retry(func, path, exc)
+
+
+@dataclass
+class _Deleted:
+    removed: int
+    kept: int
+    total: int
+    reason: str | None  # why the first item was kept
+
+
+def _delete_original(manifest: Manifest) -> _Deleted:
+    """Delete exactly what was zipped: each file only if it is unchanged, then the folders deepest first,
+    each only if empty. Anything added or changed since it was zipped (and its folders) survives."""
+    result = _Deleted(0, 0, len(manifest.files) + len(manifest.dirs), None)
+
+    def keep(reason: str) -> None:
+        result.kept += 1
+        result.reason = result.reason or reason
+
+    for e in manifest.files:
+        if not os.path.lexists(e.path):
+            continue  # already gone; its data is in the zip
+        if not _unchanged(e):
+            keep(f"changed since it was zipped: {e.arcname}")
+            continue
+        try:
+            _remove(os.remove, e.path)
+            result.removed += 1
+        except OSError as exc:
+            keep(f"{e.arcname}: {exc.strerror or exc}")
+    for d in sorted(manifest.dirs, key=lambda d: d.arcname.count("/"), reverse=True):
+        try:
+            _remove(os.rmdir, d.path)  # fails on a folder that isn't empty
+            result.removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            keep(f"{d.arcname}: {exc.strerror or exc}")
+    return result
 
 
 # ---- the action -------------------------------------------------------------
@@ -384,11 +445,11 @@ def zip_and_replace(ctx: Context, job: Job, path: str, progress: Callable[[int],
     target = zip_target(path)
     partial = target + PARTIAL
     try:
-        create_zip(path, partial, progress, cancel)  # removes its own partial zip on failure
+        manifest = create_zip(path, partial, progress, cancel)  # removes its own partial zip on failure
     except _Cancelled:
         return ItemResult(path, False, None, est.size, None, CANCELLED)
     try:
-        verify_zip(path, partial)
+        verify_zip(path, partial, manifest)
         if cancel.is_set():
             raise _Cancelled()
         after = os.stat(extended(partial)).st_size
@@ -403,12 +464,21 @@ def zip_and_replace(ctx: Context, job: Job, path: str, progress: Callable[[int],
         _remove_quietly(partial)
         raise
     try:
-        _delete_original(path)
+        deleted = _delete_original(manifest)
     except Exception as exc:  # noqa: BLE001 - the zip exists either way: report it, never lose track of it
-        update_store(ctx, path, target)  # the runner only updates the store for ok items
-        return ItemResult(path, False, target, est.size, after,
+        update_store(ctx, path, target)
+        return ItemResult(path, False, target, manifest.size, after,
                           f"zip verified at {target}; original only partly deleted: {exc}")
-    return ItemResult(path, True, target, est.size, after, None)
+    if not deleted.kept:
+        return ItemResult(path, True, target, manifest.size, after, None)
+    # The runner only updates the store for ok items. An untouched original stays in it.
+    update_store(ctx, path if deleted.removed else None, target)
+    if not deleted.removed:
+        error = f"zip verified at {target}; the original was not deleted ({deleted.reason})"
+    else:
+        error = (f"zip verified at {target}; original only partly deleted: "
+                 f"{deleted.kept} of {deleted.total} items kept ({deleted.reason})")
+    return ItemResult(path, False, target, manifest.size, after, error)
 
 
 ACTIONS["zip"] = zip_and_replace

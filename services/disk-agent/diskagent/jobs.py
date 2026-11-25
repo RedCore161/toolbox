@@ -511,8 +511,9 @@ class JobRunner:
 
 
 # ---- scan store upkeep --------------------------------------------------------
-def update_store(ctx: Context, path: str, target: str | None) -> None:
-    """Keep the scan store in step with the disk after an item: `path` is gone, `target` (a file) exists.
+def update_store(ctx: Context, path: str | None, target: str | None) -> None:
+    """Keep the scan store in step with the disk after an item: `path` (if given) is gone, `target`
+    (a file, if given) exists.
 
     Opens and closes the store itself (never call it while holding one). A failure here only makes the
     store stale; the next preflight refuses stale items ("rescan first")."""
@@ -523,7 +524,8 @@ def update_store(ctx: Context, path: str, target: str | None) -> None:
     if store is None:
         return
     try:
-        store.apply_removed(path)
+        if path:
+            store.apply_removed(path)
         if target:
             added = _added_row(ctx, store, target)
             if added is not None:

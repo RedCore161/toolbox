@@ -53,6 +53,7 @@ def make_project(tree):
     ro = tree.root / "proj" / "sub" / "readonly.txt"
     ro.write_text("keep me")
     os.chmod(ro, stat.S_IREAD)  # read-only attribute: the delete must clear it
+    (tree.root / "proj" / "zero.bin").write_bytes(b"")
     return str(tree.root / "proj")
 
 
@@ -85,7 +86,8 @@ def test_zip_folder_roundtrip(ztree, tmp_path):
     with zipfile.ZipFile(zip_path) as zf:
         assert zf.testzip() is None
         names = set(zf.namelist())
-        assert {"proj/", "proj/empty/", "proj/empty/deeper/", "proj/sub/", "proj/a.txt"} <= names
+        assert {"proj/", "proj/empty/", "proj/empty/deeper/", "proj/sub/", "proj/a.txt", "proj/zero.bin"} <= names
+        assert zf.getinfo("proj/zero.bin").file_size == 0
         info = zf.getinfo("proj/a.txt")
         assert info.compress_type == zipfile.ZIP_DEFLATED
         assert abs(time.mktime(info.date_time + (0, 0, -1)) - mtime) <= 2  # mtime kept
@@ -139,7 +141,7 @@ def test_verify_failure_keeps_original(ztree, monkeypatch):
     original = read_all(folder)
     ztree.scan()
 
-    def broken(src, zip_path):
+    def broken(src, zip_path, manifest):
         assert zip_path.endswith(".zip.partial") and os.path.exists(extended(zip_path))
         raise VerifyError("the zip doesn't match the original")
 
@@ -161,13 +163,13 @@ def test_verify_failure_keeps_original(ztree, monkeypatch):
 def test_verify_rereads_the_zip_from_disk(ztree):
     folder = make_project(ztree)
     zip_path = str(ztree.root / "check.zip")
-    archive.create_zip(folder, zip_path, lambda n: None, threading.Event())
-    archive.verify_zip(folder, zip_path)
+    manifest = archive.create_zip(folder, zip_path, lambda n: None, threading.Event())
+    archive.verify_zip(folder, zip_path, manifest)
     ztree.write("proj/sub/new.txt", 10)  # the source no longer matches the zip
     with pytest.raises(VerifyError):
-        archive.verify_zip(folder, zip_path)
+        archive.verify_zip(folder, zip_path, manifest)
     os.remove(ztree.root / "proj" / "sub" / "new.txt")
-    archive.verify_zip(folder, zip_path)
+    archive.verify_zip(folder, zip_path, manifest)
     with zipfile.ZipFile(zip_path) as zf:
         info = zf.getinfo("proj/a.txt")
     at = info.header_offset + 30 + len(info.filename.encode()) + 10  # inside a.txt's compressed data
@@ -177,7 +179,7 @@ def test_verify_rereads_the_zip_from_disk(ztree):
         f.seek(at)
         f.write(bytes([byte[0] ^ 0xFF]))
     with pytest.raises(VerifyError):
-        archive.verify_zip(folder, zip_path)
+        archive.verify_zip(folder, zip_path, manifest)
 
 
 def test_cancel_midway_keeps_original(ztree):
@@ -228,8 +230,8 @@ def test_long_path_zip(ztree, tmp_path):
         f.write(b"x" * 5000)
     target = zip_target(inner)
     assert len(target) > 260
-    archive.create_zip(inner, target, lambda n: None, threading.Event())
-    archive.verify_zip(inner, target)
+    manifest = archive.create_zip(inner, target, lambda n: None, threading.Event())
+    archive.verify_zip(inner, target, manifest)
 
 
 def test_estimate_text_vs_random(tmp_path):
@@ -369,18 +371,25 @@ def test_store_updated_after_zip(ztree):
 def test_partial_delete_keeps_the_zip(ztree, monkeypatch):
     folder = make_project(ztree)
     ztree.scan()
+    real_verify, handles = archive.verify_zip, []
 
-    def half_rmtree(path, onexc):
-        os.remove(os.path.join(path, "a.txt"))
-        raise PermissionError(5, "Access is denied", os.path.join(path, "sub"))
+    def verify_then_lock(src, zip_path, manifest):
+        real_verify(src, zip_path, manifest)
+        handles.append(open(os.path.join(folder, "sub", "b.bin"), "rb"))  # no delete sharing: can't be removed
 
-    monkeypatch.setattr(archive.shutil, "rmtree", half_rmtree)
+    monkeypatch.setattr(archive, "verify_zip", verify_then_lock)
     svc = ztree.services
-    job = wait_finished(svc, svc.jobs.submit("zip", [folder]).id)
+    try:
+        job = wait_finished(svc, svc.jobs.submit("zip", [folder]).id)
+    finally:
+        for h in handles:
+            h.close()
     zip_path = str(ztree.root / "proj.zip")
     [r] = job.results
     assert not r.ok and r.target == zip_path and r.after == os.path.getsize(zip_path)
-    assert r.error.startswith(f"zip verified at {zip_path}; original only partly deleted: ")
+    # b.bin and the two folders holding it are kept, of 4 files + 4 folders
+    assert r.error.startswith(f"zip verified at {zip_path}; original only partly deleted: 3 of 8 items kept (")
+    assert listing(folder) == ["sub"] and listing(os.path.join(folder, "sub")) == ["b.bin"]
     with zipfile.ZipFile(zip_path) as zf:
         assert zf.testzip() is None and "proj/a.txt" in zf.namelist()
     store = svc.store()
@@ -390,6 +399,118 @@ def test_partial_delete_keeps_the_zip(ztree, monkeypatch):
         store.close()
     [entry] = svc.history.list()
     assert (entry.target, entry.ok, entry.after_bytes) == (zip_path, False, r.after)
+
+
+def test_original_not_deleted_at_all(ztree, monkeypatch):
+    pst = ztree.write("mail.pst", 5000)
+    ztree.scan()
+    real_verify, handles = archive.verify_zip, []
+
+    def verify_then_lock(src, zip_path, manifest):
+        real_verify(src, zip_path, manifest)
+        handles.append(open(pst, "rb"))
+
+    monkeypatch.setattr(archive, "verify_zip", verify_then_lock)
+    try:
+        r = archive.zip_and_replace(ztree.ctx, job_for(pst), pst, lambda n: None, threading.Event())
+    finally:
+        for h in handles:
+            h.close()
+    zip_path = str(ztree.root / "mail.pst.zip")
+    assert not r.ok and r.target == zip_path
+    assert r.error.startswith(f"zip verified at {zip_path}; the original was not deleted (")
+    assert os.path.getsize(pst) == 5000
+    store = ztree.services.store()
+    try:
+        assert store.lookup(pst) is not None and store.lookup(zip_path) is not None
+    finally:
+        store.close()
+
+
+def test_file_added_during_verify_survives(ztree, monkeypatch):
+    folder = make_project(ztree)
+    ztree.scan()
+    real_testzip = zipfile.ZipFile.testzip
+    new = ztree.root / "proj" / "sub" / "new_during_verify.txt"
+
+    def add_then_test(self):
+        new.write_bytes(b"important new data")
+        return real_testzip(self)
+
+    monkeypatch.setattr(zipfile.ZipFile, "testzip", add_then_test)
+    r = archive.zip_and_replace(ztree.ctx, job_for(folder), folder, lambda n: None, threading.Event())
+    assert not r.ok and r.target is None and r.error.endswith("; nothing was deleted")
+    assert new.read_bytes() == b"important new data"
+    assert os.path.exists(os.path.join(folder, "a.txt"))
+    assert listing(ztree.root) == ["proj"]
+
+
+def test_same_size_edit_during_verify_keeps_original(ztree, monkeypatch):
+    folder = make_project(ztree)
+    a = os.path.join(folder, "a.txt")
+    with open(a, "wb") as f:
+        f.write(b"version-1 " * 1000)
+    ztree.scan()
+    real_testzip = zipfile.ZipFile.testzip
+
+    def edit_then_test(self):
+        with open(a, "wb") as f:
+            f.write(b"version-2 " * 1000)  # same size, new content
+        return real_testzip(self)
+
+    monkeypatch.setattr(zipfile.ZipFile, "testzip", edit_then_test)
+    r = archive.zip_and_replace(ztree.ctx, job_for(folder), folder, lambda n: None, threading.Event())
+    assert not r.ok and r.error.endswith("; nothing was deleted")
+    with open(a, "rb") as f:
+        assert f.read() == b"version-2 " * 1000
+    assert listing(ztree.root) == ["proj"]
+
+
+def test_changes_after_verify_survive_the_delete(ztree, monkeypatch):
+    folder = make_project(ztree)
+    a = os.path.join(folder, "a.txt")
+    ztree.scan()
+    real_verify = archive.verify_zip
+    size = os.path.getsize(a)
+    late = ztree.root / "proj" / "empty" / "deeper" / "late.txt"
+
+    def verify_then_change(src, zip_path, manifest):
+        real_verify(src, zip_path, manifest)
+        with open(a, "wb") as f:
+            f.write(b"z" * size)  # same size, new content
+        st = os.stat(a)
+        os.utime(a, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        late.write_bytes(b"late")
+
+    monkeypatch.setattr(archive, "verify_zip", verify_then_change)
+    r = archive.zip_and_replace(ztree.ctx, job_for(folder), folder, lambda n: None, threading.Event())
+    zip_path = str(ztree.root / "proj.zip")
+    assert not r.ok and r.target == zip_path
+    # a.txt, proj/, empty/ and empty/deeper/ are kept (late.txt was never in the manifest)
+    assert r.error.startswith(f"zip verified at {zip_path}; original only partly deleted: 4 of 8 items kept (")
+    assert "changed since it was zipped" in r.error
+    with open(a, "rb") as f:
+        assert f.read() == b"z" * size
+    assert late.read_bytes() == b"late"
+    assert listing(folder) == ["a.txt", "empty"]
+
+
+def test_cancel_between_verify_and_rename(ztree, monkeypatch):
+    folder = make_project(ztree)
+    original = read_all(folder)
+    ztree.scan()
+    cancel = threading.Event()
+    real_verify = archive.verify_zip
+
+    def verify_then_cancel(src, zip_path, manifest):
+        real_verify(src, zip_path, manifest)
+        cancel.set()
+
+    monkeypatch.setattr(archive, "verify_zip", verify_then_cancel)
+    r = archive.zip_and_replace(ztree.ctx, job_for(folder), folder, lambda n: None, cancel)
+    assert not r.ok and r.target is None and r.error == archive.CANCELLED
+    assert read_all(folder) == original
+    assert listing(ztree.root) == ["proj"]
 
 
 def test_estimate_endpoint(ztree, monkeypatch):
