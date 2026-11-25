@@ -66,6 +66,20 @@ def test_cancel_returns_empty(tmp_path):
     assert find_duplicates([a, b], no_progress, cancel) == []
 
 
+def test_progress_never_exceeds_total_and_is_monotonic(tmp_path, monkeypatch):
+    monkeypatch.setattr("diskagent.duplicates._REPORT_EVERY", 0)
+    data = os.urandom(MIB // 2)
+    big = os.urandom(5 * MIB)
+    files = [make(tmp_path, "a.bin", data, 1), make(tmp_path, "b.bin", data, 2),
+             make(tmp_path, "c.bin", big, 3), make(tmp_path, "d.bin", big, 4)]
+    calls = []
+    find_duplicates(files, lambda d, t: calls.append((d, t)), Event())
+    assert len(calls) > 2
+    assert all(d <= t for d, t in calls)
+    dones = [d for d, _ in calls]
+    assert dones == sorted(dones)
+
+
 def test_progress_reports_final_total(tmp_path):
     data = os.urandom(MIB)
     a = make(tmp_path, "a.bin", data, 1000)
@@ -87,20 +101,23 @@ def rows(store):
 
 
 def test_mark_older_copy_safe_newest_stays_check(store):
-    old = FileRow("C:\a\old.bin", 5, 1000, 1000, "other", "check", "")
-    new = FileRow("C:\b\new.bin", 5, 2000, 2000, "other", "check", "")
+    old = FileRow(r"C:\dir_a\old.bin", 5, 1000, 1000, "other", "check", "")
+    new = FileRow(r"C:\dir_b\new.bin", 5, 2000, 2000, "other", "check", "")
     store.add_files([old, new])
     mark_duplicates(store, [[old.path, new.path]])
     r = rows(store)
-    assert r[old.path].safety == "safe" and r[old.path].reason == DUP_REASON
+    assert r[old.path].safety == "safe"
+    assert r[old.path].reason == DUP_REASON
     assert r[new.path].safety == "check"
-    assert r[old.path].dup_group == r[new.path].dup_group is not None
+    assert r[old.path].dup_group is not None
+    assert r[old.path].dup_group == r[new.path].dup_group
 
 
 def test_keep_file_in_group_stays_keep(store):
-    old = FileRow("C:\a\old.bin", 5, 1000, 1000, "other", "keep", "System file")
-    new = FileRow("C:\b\new.bin", 5, 2000, 2000, "other", "check", "")
+    old = FileRow(r"C:\dir_a\old.bin", 5, 1000, 1000, "other", "keep", "System file")
+    new = FileRow(r"C:\dir_b\new.bin", 5, 2000, 2000, "other", "check", "")
     store.add_files([old, new])
     mark_duplicates(store, [[old.path, new.path]])
     r = rows(store)
-    assert r[old.path].safety == "keep" and r[old.path].reason == "System file"
+    assert r[old.path].safety == "keep"
+    assert r[old.path].reason == "System file"

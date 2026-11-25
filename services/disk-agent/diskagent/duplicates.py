@@ -14,6 +14,11 @@ _REPORT_EVERY = 0.5
 DUPLICATE_REASON = "Duplicate (a newer copy exists)"
 
 
+def _sampled_bytes(size: int) -> int:
+    offsets = (0, max(0, size // 2 - CHUNK // 2), max(0, size - CHUNK))
+    return sum(min(CHUNK, size - o) for o in offsets)
+
+
 class _Cancelled(Exception):
     pass
 
@@ -75,17 +80,18 @@ def find_duplicates(files: list[FileRow], progress: Callable[[int, int], None],
     for row in files:
         by_size[row.size].append(row)
     candidates = [g for g in by_size.values() if len(g) >= 2]
-    total = sum(r.size for g in candidates for r in g)
+    total = sum(_sampled_bytes(r.size) for g in candidates for r in g)
     hasher = _Hasher(total, progress, cancel)
     groups: list[list[str]] = []
     try:
         for same_size in candidates:
             for sampled in _collisions(same_size, hasher.sampled):
+                hasher.total += sum(r.size for r in sampled)
                 for identical in _collisions(sampled, hasher.full):
                     groups.append([r.path for r in identical])
     except _Cancelled:
         return []
-    progress(total, total)
+    progress(hasher.done, hasher.done)
     return groups
 
 
