@@ -7,6 +7,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M9 12h14v11H9z' fill='none' stroke='white' stroke-width='2.5'/%3E%3Cpath d='M13 12V9h6v3' fill='none' stroke='white' stroke-width='2.5'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="{% static 'web/app.css' %}">
   <script src="{% static 'web/app.js' %}" defer></script>
+  <script src="{% static 'web/disk.js' %}" defer></script>
   <script src="{% static 'web/studio.js' %}" defer></script>
 </head>
 <body>
@@ -17,6 +18,7 @@
       <button role="tab" class="tab" data-tab="vision" aria-selected="false">Image tools</button>
       <button role="tab" class="tab" data-tab="audio" aria-selected="false">Audio studio</button>
       <button role="tab" class="tab" data-tab="snippets" aria-selected="false">Snippets</button>
+      <button role="tab" class="tab" data-tab="disk" aria-selected="false">Disk cleanup</button>
     </nav>
     <div class="status" id="status" aria-live="polite">
       <!-- Speech and vision run on demand: click to start or stop. -->
@@ -25,6 +27,7 @@
       <button class="chip" data-service="stems"><i></i>Stems</button>
       <button class="chip" data-service="voice"><i></i>Voice</button>
       <span class="chip" data-service="vault"><i></i>Vault</span>
+      <span class="chip" data-service="disk"><i></i>Disk</span>
     </div>
   </header>
 
@@ -384,6 +387,162 @@
           <div class="row end">
             <button class="btn ghost" type="button" data-act="close">Cancel</button>
             <button class="btn primary" type="submit">Import</button>
+          </div>
+        </form>
+      </dialog>
+    </section>
+
+    <!-- ───────────── Disk cleanup ───────────── -->
+    <section class="panel disk" id="tab-disk" hidden>
+      <div class="card" id="disk-login" hidden>
+        <p>Disk cleanup lists your files and can delete them, so it needs a login.</p>
+        <div class="row">
+          <a class="btn primary" href="/admin/login/?next=/">Log in</a>
+          <small>No user yet? <code>docker compose exec backend python manage.py createsuperuser</code></small>
+        </div>
+      </div>
+
+      <div class="card stack-tight" id="disk-offline" hidden>
+        <p><strong>The disk agent isn't running.</strong> It runs on Windows itself, not in Docker. Start it in PowerShell:</p>
+        <div class="code"><div class="line"><code>services\disk-agent\start-agent.ps1</code><button class="copy-line" id="disk-start-copy" title="Copy the command">Copy</button></div></div>
+        <div class="row">
+          <button class="btn ghost" id="disk-retry">Try again</button>
+          <small id="disk-offline-detail"></small>
+        </div>
+      </div>
+
+      <p class="hint" id="disk-msg" role="status"></p>
+
+      <div class="disk-main" id="disk-main" hidden>
+        <div class="disk-kpis">
+          <div class="card kpi"><small id="disk-drive-label">C: used</small><b id="disk-drive"></b><small id="disk-free"></small></div>
+          <div class="card kpi"><small id="disk-big-label">Big files</small><b id="disk-big"></b><small id="disk-big-size"></small></div>
+          <div class="card kpi"><small>Likely reclaimable</small><b class="ok" id="disk-reclaim"></b><small>safe + check items</small></div>
+          <div class="card kpi"><small>Recycle Bin</small><b id="disk-bin"></b>
+            <div class="row"><small id="disk-bin-info"></small><button class="btn ghost small" id="disk-empty">Empty…</button></div></div>
+        </div>
+
+        <div class="card disk-scan">
+          <span id="disk-scanned"></span>
+          <span class="grow disk-progress" id="disk-progress"></span>
+          <label class="inline" for="disk-threshold">Files over <input type="number" id="disk-threshold" min="50" step="50" value="250"> MB</label>
+          <button class="btn ghost" id="disk-rescan">Rescan</button>
+        </div>
+        <p class="hint error" id="disk-scan-error" hidden></p>
+
+        <div class="card disk-first" id="disk-first" hidden>
+          <p>No scan yet. A scan lists every big file and folder; nothing is changed.</p>
+          <button class="btn primary big" id="disk-first-scan">Scan C:</button>
+        </div>
+
+        <div class="card disk-jobs" id="disk-jobs" hidden></div>
+
+        <div class="disk-results" id="disk-results">
+          <div class="card">
+            <h2 class="disk-h">Space by type</h2>
+            <div class="typebar" id="disk-typebar" role="group" aria-label="Space by type"></div>
+            <div class="legend" id="disk-legend"></div>
+          </div>
+
+          <div class="card" id="disk-wins-card">
+            <h2 class="disk-h">Quick wins</h2>
+            <div class="wins" id="disk-wins"></div>
+          </div>
+
+          <div class="card">
+            <h2 class="disk-h">Folders</h2>
+            <nav class="crumbs" id="disk-crumbs" aria-label="Folder path"></nav>
+            <div class="folders" id="disk-folders"></div>
+          </div>
+
+          <div class="card" id="disk-files-card">
+            <div class="row between wrap">
+              <h2 class="disk-h" id="disk-files-title">Big files</h2>
+              <div class="disk-seg" role="radiogroup" aria-label="Show">
+                <button role="radio" data-view="all" aria-checked="true">All</button>
+                <button role="radio" data-view="selected" aria-checked="false" id="disk-view-selected">Selected</button>
+              </div>
+            </div>
+            <div class="disk-filters" id="disk-filters">
+              <select id="disk-f-type" aria-label="Type"><option value="">All types</option></select>
+              <select id="disk-f-safety" aria-label="Safety">
+                <option value="">All safety</option><option value="safe">safe</option>
+                <option value="check">check</option><option value="keep">keep</option>
+              </select>
+              <input type="search" id="disk-f-q" placeholder="Search path" aria-label="Search path">
+              <select id="disk-f-age" aria-label="Older than">
+                <option value="">Any age</option><option value="365">Older than 1 year</option>
+                <option value="730">Older than 2 years</option><option value="1825">Older than 5 years</option>
+              </select>
+              <label class="inline"><input type="checkbox" id="disk-f-dupes"> Duplicates only</label>
+              <button class="btn ghost small" id="disk-f-folder" hidden title="Show files from every folder"></button>
+            </div>
+            <p class="hint" id="disk-atime-note" hidden>Last opened isn't shown: Windows doesn't record it reliably on this drive.</p>
+            <div class="disk-table-wrap">
+              <table class="disk-table">
+                <thead><tr id="disk-head"></tr></thead>
+                <tbody id="disk-rows"></tbody>
+              </table>
+            </div>
+            <div class="row">
+              <small id="disk-count"></small>
+              <button class="btn ghost small" id="disk-more" hidden>Load more</button>
+            </div>
+          </div>
+
+          <details class="card disk-history" id="disk-history">
+            <summary>History</summary>
+            <div class="disk-table-wrap">
+              <table class="disk-table">
+                <thead><tr><th>Time</th><th>Action</th><th>Path</th><th>Target</th><th>Before → after</th><th>Result</th></tr></thead>
+                <tbody id="disk-history-rows"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+
+        <div class="disk-bar" id="disk-bar" hidden>
+          <strong id="disk-bar-count"></strong>
+          <span class="grow hint" id="disk-bar-note"></span>
+          <button class="btn" data-action="recycle">Recycle</button>
+          <button class="btn" data-action="zip">Zip &amp; replace</button>
+          <button class="btn primary" data-action="move">Move to…</button>
+          <button class="btn ghost" id="disk-clear">Clear</button>
+        </div>
+      </div>
+
+      <dialog id="disk-dialog" class="disk-dialog">
+        <form id="disk-dialog-form" class="stack">
+          <h2 id="disk-dialog-title"></h2>
+          <div class="field" id="disk-dest" hidden>
+            <label for="disk-dest-select">Destination</label>
+            <select id="disk-dest-select"></select>
+            <input id="disk-dest-folder" placeholder="Folder, e.g. D:\Archive" aria-label="Folder" hidden>
+          </div>
+          <p id="disk-dialog-lead"></p>
+          <ul class="disk-items" id="disk-dialog-items"></ul>
+          <p class="hint" id="disk-dialog-notes"></p>
+          <div id="disk-problems" hidden>
+            <p class="hint error">Refused, nothing was changed:</p>
+            <ul class="disk-items problems" id="disk-problem-list"></ul>
+          </div>
+          <p class="hint error" id="disk-dialog-msg" role="status"></p>
+          <div class="row end">
+            <button class="btn ghost" type="button" id="disk-dialog-empty" hidden>Empty Recycle Bin…</button>
+            <button class="btn ghost" type="button" data-act="close">Cancel</button>
+            <button class="btn primary" type="submit" id="disk-dialog-start">Start</button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog id="disk-empty-dialog">
+        <form id="disk-empty-form" class="stack">
+          <h2>Empty Recycle Bin</h2>
+          <p id="disk-empty-text"></p>
+          <p class="hint error" id="disk-empty-msg" role="status"></p>
+          <div class="row end">
+            <button class="btn ghost" type="button" data-act="close">Cancel</button>
+            <button class="btn primary danger-fill" type="submit">Empty Recycle Bin</button>
           </div>
         </form>
       </dialog>

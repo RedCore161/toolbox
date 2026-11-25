@@ -24,7 +24,7 @@ async function api(url, { method = "GET", body } = {}) {
   });
   if (resp.status === 204) return null;
   const data = await resp.json().catch(() => ({ detail: `${resp.status} ${resp.statusText}` }));
-  if (!resp.ok) throw Object.assign(new Error(errorText(data)), { status: resp.status });
+  if (!resp.ok) throw Object.assign(new Error(errorText(data)), { status: resp.status, data });
   return data;
 }
 
@@ -87,6 +87,7 @@ function showTab(name) {
   storage("tab", name);
   wake(TAB_SERVICE[name]);
   if (name === "snippets") loadSnippets();
+  document.dispatchEvent(new CustomEvent("tabshown", { detail: name }));
 }
 $$(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
@@ -103,7 +104,7 @@ async function pollHealth() {
     health = await (await fetch("/api/health/")).json();
   } catch { /* backend unreachable */ }
   let busy = false;
-  for (const service of ["stt", "vision", "stems", "voice", "vault"]) {
+  for (const service of ["stt", "vision", "stems", "voice", "vault", "disk"]) {
     const info = health?.[service];
     const state = info?.state;
     const chip = $(`.chip[data-service="${service}"]`);
@@ -116,6 +117,7 @@ async function pollHealth() {
     if (off) title = "stopped, click to start";
     else if (state === "missing") title = "no container: docker compose --profile ondemand create";
     else if (info?.ok && state === "running") title += ", click to stop";
+    else if (service === "disk" && !info?.ok) title = "not running: start services\\disk-agent\\start-agent.ps1";
     chip.title = title;
   }
   if (health?.stt?.languages) fillLanguages(health.stt.languages, health.stt.default);
