@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gc
 import hmac
+import logging
 import ntpath
 import os
 import shutil
@@ -34,6 +35,7 @@ MIN_THRESHOLD_MB = 50
 _REPLACE_ATTEMPTS = 50
 _REPLACE_DELAY = 0.1
 _EXCLUSIVE_TIMEOUT = 30.0
+log = logging.getLogger(__name__)
 
 
 class Gate:
@@ -214,9 +216,11 @@ def run_scan(services: Services, threshold_bytes: int) -> None:
     cfg, st = services.config, services.scan_state
     new_path = cfg.data_dir / "scan-new.db"
     store: Store | None = None
+    started = time.monotonic()
     try:
         rules = Rules(cfg.scan_roots, [str(cfg.repo_dir), str(cfg.data_dir)])
         roots = paths.top_level_only(list(cfg.scan_roots))
+        log.info("scan started: roots %s, threshold %d bytes", roots, threshold_bytes)
 
         def on_scan(p) -> None:
             st.progress = asdict(p)
@@ -235,12 +239,20 @@ def run_scan(services: Services, threshold_bytes: int) -> None:
         if st.cancel.is_set():
             raise RuntimeError("Scan cancelled")
         mark_duplicates(store, groups)
+        files = sum(c for _, c, _ in store.type_totals())
         store.close()
         store = None
-        if not _replace_store(services, new_path):
+        promoted = _replace_store(services, new_path)
+        if not promoted:
             st.pending_promote = True  # complete scan: kept and promoted by the next request
+        log.info("scan finished in %.0f s: %d big files, %d duplicate groups%s", time.monotonic() - started,
+                 files, len(groups), "" if promoted else " (swapped in on the next request)")
     except BaseException as exc:  # noqa: BLE001 - recorded for /summary, the old scan stays
         st.error = str(exc) or type(exc).__name__
+        if st.cancel.is_set():
+            log.info("scan cancelled")
+        else:
+            log.error("scan failed: %s", st.error, exc_info=True)
         if store is not None:
             store.close()
             store = None

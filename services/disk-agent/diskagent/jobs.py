@@ -421,6 +421,8 @@ class JobRunner:
                 self._trim()
                 self._start_worker()
                 self._wake.notify_all()
+            log.info("job %s %s queued: %d items, %d bytes, destination %s", job.id, action, len(top),
+                     job.total_bytes, destination)
             return job
         finally:
             with self._lock:
@@ -499,6 +501,7 @@ class JobRunner:
             try:
                 self._run(job)
             except Exception as exc:  # noqa: BLE001 - a runner bug must not kill the queue
+                log.exception("job %s %s crashed", job.id, job.action)
                 job.state = "failed"
                 job.results.append(ItemResult(job.current, False, None, 0, None, str(exc) or type(exc).__name__))
             finally:
@@ -519,6 +522,7 @@ class JobRunner:
             job.results = [ItemResult(p.path, False, None, sizes.get(p.path, 0), None, p.reason)
                            for p in exc.problems]
             job.state = "failed"
+            log.warning("job %s %s refused when it started: %s", job.id, job.action, exc)
             return
         action = ACTIONS[job.action]
         for path in job.paths:
@@ -536,16 +540,28 @@ class JobRunner:
                 result = ItemResult(path, False, None, size, None, str(exc) or type(exc).__name__)
             job.results.append(result)
             job.done_bytes = base + size
+            _log_result(job, result)
             if result.ok:
                 update_store(self.ctx, result.path, result.target)
-            self.ctx.history.add(HistoryEntry(self.ctx.now(), job.id, job.action, path, result.target,
-                                              result.before, result.after, result.ok, result.error))
+            try:
+                self.ctx.history.add(HistoryEntry(self.ctx.now(), job.id, job.action, path, result.target,
+                                                  result.before, result.after, result.ok, result.error))
+            except Exception:  # noqa: BLE001 - the item is done either way; its result stays as it is
+                log.exception("job %s: history entry for %s could not be written", job.id, path)
         if cancel.is_set():
             job.state = "cancelled"
         elif job.results and not any(r.ok for r in job.results):
             job.state = "failed"
         else:
             job.state = "done"
+        log.info("job %s %s: %s", job.id, job.action, job.state)
+
+
+def _log_result(job: Job, r: ItemResult) -> None:
+    if r.ok:
+        log.info("job %s: %s %s -> %s: ok (%s -> %s bytes)", job.id, job.action, r.path, r.target, r.before, r.after)
+    else:
+        log.warning("job %s: %s %s -> %s: failed: %s", job.id, job.action, r.path, r.target, r.error)
 
 
 # ---- scan store upkeep --------------------------------------------------------
@@ -558,6 +574,7 @@ def update_store(ctx: Context, path: str | None, target: str | None) -> None:
     try:
         store = ctx.store()
     except Exception:  # noqa: BLE001
+        log.exception("scan store could not be opened to record %s / %s", path, target)
         return
     if store is None:
         return
@@ -571,7 +588,7 @@ def update_store(ctx: Context, path: str | None, target: str | None) -> None:
             if added is not None:
                 store.apply_added(added)
     except Exception:  # noqa: BLE001
-        pass
+        log.exception("scan store could not be updated for %s / %s (it is stale until the next scan)", path, target)
     finally:
         store.close()
 
