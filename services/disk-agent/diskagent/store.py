@@ -160,29 +160,32 @@ class Store:
                                  [(k, json.dumps(v)) for k, v in kv.items()])
             self._db.commit()
 
-    def _adjust_ancestors(self, path: str, d_size: int, d_count: int, mtime: float | None = None) -> None:
+    def _adjust_ancestors(self, path: str, d_size: int, d_count: int, mtime: float | None = None,
+                          d_log: int = 0) -> None:
         for anc in _ancestors(path):
             self._db.execute(
                 "UPDATE folders SET size = MAX(0, size + ?), file_count = MAX(0, file_count + ?),"
-                " newest_mtime = MAX(newest_mtime, ?) WHERE key = ?",
-                (d_size, d_count, mtime or 0.0, paths.key(anc)))
+                " newest_mtime = MAX(newest_mtime, ?), log_bytes = MAX(0, log_bytes + ?) WHERE key = ?",
+                (d_size, d_count, mtime or 0.0, d_log, paths.key(anc)))
 
     def apply_removed(self, path: str) -> None:
         k = paths.key(path)
         with self._lock:
-            folder = self._db.execute("SELECT size, file_count FROM folders WHERE key=?", (k,)).fetchone()
+            folder = self._db.execute("SELECT size, file_count, log_bytes FROM folders WHERE key=?",
+                                      (k,)).fetchone()
             if folder:
-                size, count = folder
+                size, count, log = folder
                 lo, hi = _subtree_bounds(k)
                 self._db.execute("DELETE FROM folders WHERE key=? OR (key>=? AND key<?)", (k, lo, hi))
                 self._db.execute("DELETE FROM files WHERE key>=? AND key<?", (lo, hi))
             else:
-                file = self._db.execute("SELECT size FROM files WHERE key=?", (k,)).fetchone()
+                file = self._db.execute("SELECT size, type FROM files WHERE key=?", (k,)).fetchone()
                 if not file:
                     return
                 size, count = file[0], 1
+                log = size if file[1] == "log" else 0
                 self._db.execute("DELETE FROM files WHERE key=?", (k,))
-            self._adjust_ancestors(path, -size, -count)
+            self._adjust_ancestors(path, -size, -count, d_log=-log)
             self._db.commit()
 
     def apply_added(self, row: FileRow) -> None:
@@ -190,7 +193,8 @@ class Store:
         with self._lock:
             if row.size >= threshold:
                 self.add_files([row])
-            self._adjust_ancestors(row.path, row.size, 1, row.mtime)
+            self._adjust_ancestors(row.path, row.size, 1, row.mtime,
+                                   d_log=row.size if row.type == "log" else 0)
             self._db.commit()
 
     def set_duplicates(self, groups: list[list[str]]) -> None:

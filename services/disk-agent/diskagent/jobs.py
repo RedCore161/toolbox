@@ -1,0 +1,459 @@
+"""Cleanup jobs: preflight checks, a one-at-a-time job queue, and the actions.
+
+Nothing from the UI is trusted. `JobRunner.submit` runs the action's preflight before queueing, and the
+worker runs it again when the job leaves the queue (an earlier job may have changed the disk or the bin).
+
+Adding an action (Tasks 7/8):
+
+    ACTIONS["zip"] = zip_item    # (ctx, job, path, on_bytes, cancel) -> ItemResult
+    PREFLIGHT["zip"] = lambda ctx, paths, destination: collect(ctx, paths, preflight_zip)
+
+`collect` refuses while a scan runs, reduces the selection to top-level paths, runs `preflight_common`
+plus the given checks (each `check(ctx, top_level_paths)`, raising PreflightError) and raises one
+PreflightError with every problem found; otherwise it returns the top-level paths. A check that needs the
+destination is wrapped: `collect(ctx, paths, lambda c, top: preflight_move(c, top, destination))`.
+
+An action handles one top-level path. It reports progress within the item via `on_bytes(bytes_done)`,
+should stop early when `cancel` is set, and may raise (the item is then recorded as failed with the
+exception text). After an ok item the runner removes `path` from the scan store and, if
+`ItemResult.target` is a file inside a scanned root (e.g. the zip written next to the original), adds it.
+Every item gets a history entry.
+"""
+from __future__ import annotations
+
+import ntpath
+import os
+import stat
+import threading
+import uuid
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
+from threading import Event
+from typing import Callable, Iterator, Literal
+
+from . import winapi
+from .classify import Rules, file_type
+from .config import Config
+from .paths import extended, is_within, norm, top_level_only
+from .recyclebin import RecycleBin, RecycleBinError
+from .scanner import CLOUD_ATTRS
+from .store import FileRow, FolderRow, History, HistoryEntry, Store
+
+NOT_FOUND = "not found, rescan first"
+CHANGED = "changed since the last scan, rescan first"
+IN_USE = "in use by another program; close it (e.g. Outlook) and try again"
+SCAN_RUNNING = "a scan is running, wait for it to finish"
+NUKE_ON_DELETE = "the Recycle Bin is set to delete files immediately"
+MTIME_SLACK = 2.0  # FAT and network shares round timestamps
+JOBS_KEPT = 50
+_GB = 1024 ** 3
+
+
+@dataclass
+class ItemResult:
+    path: str
+    ok: bool
+    target: str | None
+    before: int
+    after: int | None
+    error: str | None
+
+
+@dataclass
+class Job:
+    id: str
+    action: Literal["recycle", "zip", "move"]
+    paths: list[str]
+    destination: str | None
+    state: Literal["queued", "running", "done", "failed", "cancelled"]
+    done_bytes: int
+    total_bytes: int
+    current: str
+    results: list[ItemResult]
+    created_at: float
+    finished_at: float | None
+
+
+@dataclass
+class Problem:
+    path: str  # "" for a problem with the whole batch
+    reason: str
+
+
+class PreflightError(Exception):
+    def __init__(self, problems: list[Problem]):
+        self.problems = list(problems)
+        super().__init__("; ".join(f"{p.path or 'batch'}: {p.reason}" for p in self.problems))
+
+
+class JobsBusy(Exception):
+    """A job is queued or running."""
+
+
+@dataclass
+class Context:
+    config: Config
+    store: Callable[[], Store | None]  # opens the current scan store (caller closes it) or None
+    history: History
+    bin: RecycleBin
+    rules: Rules
+    scan_busy: Callable[[], bool]
+    now: Callable[[], float]
+
+
+# ---- preflight --------------------------------------------------------------
+def stored_sizes(ctx: Context, items: list[str]) -> dict[str, int]:
+    """Size of each path according to the scan store (0 if unknown)."""
+    store = ctx.store()
+    if store is None:
+        return {p: 0 for p in items}
+    try:
+        rows = {p: store.lookup(p) for p in items}
+    finally:
+        store.close()
+    return {p: r.size if r is not None else 0 for p, r in rows.items()}
+
+
+def _refuse_while_scanning(ctx: Context) -> None:
+    if ctx.scan_busy():
+        raise PreflightError([Problem("", SCAN_RUNNING)])
+
+
+def _folder_has_locked_file(folder: str) -> bool:
+    """Walk the folder (long-path safe, no links, no cloud-only files) until a locked file is found."""
+    stack = [extended(folder)]
+    while stack:
+        try:
+            it = os.scandir(stack.pop())
+        except OSError:
+            continue  # unreadable folders already make the folder "keep" in the scan
+        with it:
+            for entry in it:
+                try:
+                    if entry.is_symlink() or entry.is_junction():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                        continue
+                    attrs = entry.stat(follow_symlinks=False).st_file_attributes
+                except OSError:
+                    continue
+                if not attrs & CLOUD_ATTRS and winapi.is_locked(entry.path):
+                    return True
+    return False
+
+
+def _item_problem(ctx: Context, path: str, row: FileRow | FolderRow | None, scanned: bool) -> str | None:
+    try:
+        st = os.stat(extended(path), follow_symlinks=False)
+    except (OSError, ValueError):
+        return NOT_FOUND
+    if not scanned:
+        return NOT_FOUND
+    is_dir = stat.S_ISDIR(st.st_mode)
+    if row is None or isinstance(row, FolderRow) != is_dir:
+        return CHANGED
+    if not is_dir and (st.st_size != row.size or abs(st.st_mtime - row.mtime) > MTIME_SLACK):
+        return CHANGED
+    safety = ctx.rules.classify_folder(path) if is_dir else ctx.rules.classify_file(path, st.st_mtime, ctx.now())
+    if safety.tag == "keep":
+        return f"protected: {safety.reason}"
+    if row.safety == "keep":
+        return f"protected: {row.reason}"
+    if _folder_has_locked_file(path) if is_dir else winapi.is_locked(path):
+        return IN_USE
+    return None
+
+
+def preflight_common(ctx: Context, paths: list[str]) -> list[str]:
+    """Checks every action needs. Returns the top-level paths or raises PreflightError (all problems)."""
+    _refuse_while_scanning(ctx)
+    top = top_level_only(list(paths))
+    store = ctx.store()
+    if store is None:
+        rows: dict[str, FileRow | FolderRow | None] = {p: None for p in top}
+    else:
+        try:
+            rows = {p: store.lookup(p) for p in top}
+        finally:
+            store.close()  # the disk checks below may take a while; don't hold the scan store
+    problems = []
+    for p in top:
+        reason = _item_problem(ctx, p, rows[p], store is not None)
+        if reason:
+            problems.append(Problem(p, reason))
+    if problems:
+        raise PreflightError(problems)
+    return top
+
+
+def _gb(n: int) -> str:
+    return f"{n / _GB:.1f}"
+
+
+def _drive_root(path: str) -> str:
+    return ntpath.splitdrive(norm(path))[0] + "\\"
+
+
+def preflight_recycle(ctx: Context, paths: list[str]) -> None:
+    """The bin must exist, keep what it gets, and hold every item without evicting older ones."""
+    top = top_level_only(list(paths))
+    sizes = stored_sizes(ctx, top)
+    by_drive: dict[str, list[str]] = {}
+    for p in top:
+        by_drive.setdefault(_drive_root(p), []).append(p)
+    problems: list[Problem] = []
+    for root, items in by_drive.items():
+        try:
+            status = ctx.bin.status(root)
+        except RecycleBinError as exc:
+            problems.append(Problem("", f"the Recycle Bin can't be checked right now: {exc}"))
+            continue
+        if status.nuke_on_delete:
+            problems += [Problem(p, NUKE_ON_DELETE) for p in items]
+            continue
+        fitting = 0
+        for p in items:
+            if sizes[p] > status.capacity:
+                problems.append(Problem(p, f"bigger than the whole Recycle Bin ({_gb(status.capacity)} GB);"
+                                           " use Zip & replace or Move instead"))
+            else:
+                fitting += sizes[p]
+        free = max(0, status.capacity - status.bytes)
+        if fitting > free:
+            problems.append(Problem("", f"doesn't fit in the Recycle Bin: {_gb(free)} GB free of"
+                                        f" {_gb(status.capacity)} GB; empty it first"))
+    if problems:
+        raise PreflightError(problems)
+
+
+def collect(ctx: Context, paths: list[str], *checks: Callable[[Context, list[str]], object]) -> list[str]:
+    """preflight_common plus an action's own checks; one PreflightError listing every problem."""
+    _refuse_while_scanning(ctx)
+    top = top_level_only(list(paths))
+    problems: list[Problem] = []
+    for check in (preflight_common, *checks):
+        try:
+            check(ctx, top)
+        except PreflightError as exc:
+            problems += [p for p in exc.problems if p not in problems]
+    if problems:
+        raise PreflightError(problems)
+    return top
+
+
+def _preflight_recycle_job(ctx: Context, paths: list[str], destination: str | None) -> list[str]:
+    return collect(ctx, paths, preflight_recycle)
+
+
+# ---- actions ----------------------------------------------------------------
+def recycle_item(ctx: Context, job: Job, path: str, on_bytes: Callable[[int], None], cancel: Event) -> ItemResult:
+    before = stored_sizes(ctx, [path])[path]
+    ctx.bin.send(path)
+    on_bytes(before)
+    return ItemResult(path, True, None, before, None, None)
+
+
+ACTIONS: dict[str, Callable[[Context, Job, str, Callable[[int], None], Event], ItemResult]] = {
+    "recycle": recycle_item,
+}
+PREFLIGHT: dict[str, Callable[[Context, list[str], str | None], list[str]]] = {
+    "recycle": _preflight_recycle_job,
+}
+
+
+# ---- runner -----------------------------------------------------------------
+class JobRunner:
+    """FIFO job queue with one worker thread. `on_busy(bool)` reports whether jobs are queued or running."""
+
+    def __init__(self, ctx: Context, on_busy: Callable[[bool], None] = lambda busy: None):
+        self.ctx = ctx
+        self._on_busy = on_busy
+        self._lock = threading.Lock()
+        self._wake = threading.Condition(self._lock)
+        self._jobs: dict[str, Job] = {}  # insertion order = submission order
+        self._queue: deque[Job] = deque()
+        self._cancels: dict[str, Event] = {}
+        self._sizes: dict[str, dict[str, int]] = {}
+        self._holds = 0  # submissions in preflight and exclusive operations
+        self._exclusive = False
+        self._running: Job | None = None
+        self._worker: threading.Thread | None = None
+
+    # ---- public -------------------------------------------------------
+    def submit(self, action: str, paths: list[str], destination: str | None = None) -> Job:
+        if action not in ACTIONS or action not in PREFLIGHT:
+            raise ValueError(f"unknown action: {action}")
+        with self._lock:
+            self._holds += 1  # mark busy before the scan check, so no scan can start in between
+            self._report()
+        try:
+            top = PREFLIGHT[action](self.ctx, paths, destination)
+            sizes = stored_sizes(self.ctx, top)
+            job = Job(uuid.uuid4().hex, action, top, destination, "queued", 0, sum(sizes.values()), "", [],
+                      self.ctx.now(), None)  # type: ignore[arg-type]
+            with self._lock:
+                self._jobs[job.id] = job
+                self._cancels[job.id] = Event()
+                self._sizes[job.id] = sizes
+                self._queue.append(job)
+                self._trim()
+                self._start_worker()
+                self._wake.notify_all()
+            return job
+        finally:
+            with self._lock:
+                self._holds -= 1
+                self._report()
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def list(self) -> list[Job]:
+        with self._lock:
+            return list(reversed(self._jobs.values()))[:JOBS_KEPT]
+
+    def cancel(self, job_id: str) -> Job:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(job_id)
+            if job.state == "queued":
+                self._queue.remove(job)
+                job.state, job.finished_at = "cancelled", self.ctx.now()
+                self._report()
+            elif job.state == "running":
+                self._cancels[job_id].set()
+            return job
+
+    def busy(self) -> bool:
+        with self._lock:
+            return self._busy()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Run something (Empty Recycle Bin) only while no job runs, and keep jobs from starting meanwhile."""
+        with self._lock:
+            if self._busy():
+                raise JobsBusy()
+            self._exclusive = True
+            self._holds += 1
+            self._report()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._exclusive = False
+                self._holds -= 1
+                self._report()
+                self._wake.notify_all()
+
+    # ---- internals (lock held) ----------------------------------------
+    def _busy(self) -> bool:
+        return self._holds > 0 or bool(self._queue) or self._running is not None
+
+    def _report(self) -> None:
+        self._on_busy(self._busy())
+
+    def _trim(self) -> None:
+        finished = [j.id for j in self._jobs.values() if j.state not in ("queued", "running")]
+        for job_id in finished[:max(0, len(self._jobs) - JOBS_KEPT)]:
+            del self._jobs[job_id]
+
+    def _start_worker(self) -> None:
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._work, daemon=True, name="disk-jobs")
+            self._worker.start()
+
+    # ---- worker -------------------------------------------------------
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                while not self._queue or self._exclusive:
+                    self._wake.wait()
+                job = self._queue.popleft()
+                job.state = "running"
+                self._running = job
+            try:
+                self._run(job)
+            except Exception as exc:  # noqa: BLE001 - a runner bug must not kill the queue
+                job.state = "failed"
+                job.results.append(ItemResult(job.current, False, None, 0, None, str(exc) or type(exc).__name__))
+            finally:
+                job.current = ""
+                if job.finished_at is None:
+                    job.finished_at = self.ctx.now()
+                with self._lock:
+                    self._running = None
+                    self._cancels.pop(job.id, None)
+                    self._sizes.pop(job.id, None)
+                    self._report()
+
+    def _run(self, job: Job) -> None:
+        cancel, sizes = self._cancels[job.id], self._sizes[job.id]
+        try:
+            PREFLIGHT[job.action](self.ctx, job.paths, job.destination)
+        except PreflightError as exc:
+            job.results = [ItemResult(p.path, False, None, sizes.get(p.path, 0), None, p.reason)
+                           for p in exc.problems]
+            job.state = "failed"
+            return
+        action = ACTIONS[job.action]
+        for path in job.paths:
+            if cancel.is_set():
+                break
+            job.current = path
+            base, size = job.done_bytes, sizes.get(path, 0)
+
+            def on_bytes(n: int, base: int = base) -> None:
+                job.done_bytes = base + max(0, n)
+
+            try:
+                result = action(self.ctx, job, path, on_bytes, cancel)
+            except Exception as exc:  # noqa: BLE001 - recorded per item; the job goes on
+                result = ItemResult(path, False, None, size, None, str(exc) or type(exc).__name__)
+            job.results.append(result)
+            job.done_bytes = base + size
+            if result.ok:
+                self._update_store(result)
+            self.ctx.history.add(HistoryEntry(self.ctx.now(), job.id, job.action, path, result.target,
+                                              result.before, result.after, result.ok, result.error))
+        if cancel.is_set():
+            job.state = "cancelled"
+        elif job.results and not any(r.ok for r in job.results):
+            job.state = "failed"
+        else:
+            job.state = "done"
+
+    def _update_store(self, result: ItemResult) -> None:
+        """Keep the scan store in step with the disk; a failure here only makes the store stale."""
+        try:
+            store = self.ctx.store()
+        except Exception:  # noqa: BLE001
+            return
+        if store is None:
+            return
+        try:
+            store.apply_removed(result.path)
+            if result.target:
+                added = self._added_row(store, result.target)
+                if added is not None:
+                    store.apply_added(added)
+        except Exception:  # noqa: BLE001 - the next preflight refuses stale items ("rescan first")
+            pass
+        finally:
+            store.close()
+
+    def _added_row(self, store: Store, target: str) -> FileRow | None:
+        if not any(is_within(target, root) for root in store.meta().get("roots", [])):
+            return None
+        try:
+            st = os.stat(extended(target))
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        safety = self.ctx.rules.classify_file(target, st.st_mtime, self.ctx.now())
+        return FileRow(target, st.st_size, st.st_mtime, st.st_atime, file_type(target), safety.tag, safety.reason)

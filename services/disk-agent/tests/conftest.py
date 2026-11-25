@@ -1,9 +1,13 @@
+import threading
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from diskagent import scanner
 from diskagent.api import Services, create_app
+from diskagent.classify import Rules
 from diskagent.config import Config
 from diskagent.recyclebin import BinStatus
 from diskagent.store import FileRow, FolderRow, History, Store
@@ -38,16 +42,23 @@ class FakeRecycleBin:
 
     bin_status: BinStatus = field(default_factory=lambda: BinStatus(2 * MB, 3, 100 * MB, False))
     calls: list = field(default_factory=list)
+    status_error: Exception | None = None  # raised by status() when set
+    send_errors: dict = field(default_factory=dict)  # path -> exception raised by send(path)
 
     def status(self, drive: str) -> BinStatus:
         self.calls.append(("status", drive))
+        if self.status_error is not None:
+            raise self.status_error
         return self.bin_status
 
     def send(self, path: str) -> None:
         self.calls.append(("send", path))
+        if path in self.send_errors:
+            raise self.send_errors[path]
 
     def empty(self, drive: str) -> None:
         self.calls.append(("empty", drive))
+        self.bin_status = replace(self.bin_status, bytes=0, count=0)
 
 
 def make_services(tmp_path, **config_overrides) -> Services:
@@ -85,3 +96,35 @@ def small_store(tmp_path):
     ])
     s.close()
     return path
+
+
+@dataclass
+class Tree:
+    """A real folder tree under tmp_path/root, scanned into the services' scan.db."""
+
+    root: Path
+    services: Services
+
+    @property
+    def ctx(self):
+        return self.services.jobs.ctx
+
+    def write(self, rel: str, size: int) -> str:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * size)
+        return str(p)
+
+    def scan(self) -> None:
+        cfg = self.services.config
+        rules = Rules(cfg.scan_roots, [str(cfg.repo_dir), str(cfg.data_dir)])
+        scanner.scan([str(self.root)], rules, 1, self.services.scan_db, lambda p: None,
+                     threading.Event(), NOW).close()
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    monkeypatch.setattr(scanner, "MIN_FOLDER_BYTES", 0)  # keep every folder in the store
+    root = tmp_path / "root"
+    root.mkdir()
+    return Tree(root, make_services(tmp_path, scan_roots=(str(root),)))

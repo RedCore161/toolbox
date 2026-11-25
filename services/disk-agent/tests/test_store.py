@@ -131,3 +131,26 @@ def test_history_roundtrip(tmp_path):
     assert rows[0].target == "\\\\nas\\z" and rows[0].ok is False and rows[0].error == "boom"
     assert rows[1].after_bytes is None and rows[1].ok is True
     assert len(h.list(limit=1)) == 1
+
+
+def test_apply_removed_subtracts_log_bytes(tmp_path):
+    s = Store.create(tmp_path / "scan.db")
+    s.set_meta(threshold_bytes=250 * MB)
+    s.add_folders([
+        FolderRow("C:\\a", None, "a", 1000 * MB, 4, NOW, 700 * MB, "check", ""),
+        FolderRow("C:\\a\\b", "C:\\a", "b", 700 * MB, 2, NOW, 400 * MB, "check", ""),
+        FolderRow("C:\\a\\logs", "C:\\a", "logs", 300 * MB, 2, NOW, 300 * MB, "check", ""),
+    ])
+    s.add_files([
+        fr("C:\\a\\b\\old.log", 400 * MB, NOW, "log", "safe"),
+        fr("C:\\a\\b\\movie.mp4", 300 * MB, NOW, "video"),
+    ])
+    s.apply_removed("C:\\a\\b\\old.log")
+    assert s.lookup("C:\\a\\b").log_bytes == 0
+    assert s.lookup("C:\\a").log_bytes == 300 * MB
+    s.apply_removed("C:\\a\\b\\movie.mp4")
+    assert s.lookup("C:\\a").log_bytes == 300 * MB
+    s.apply_removed("C:\\a\\logs")
+    assert s.lookup("C:\\a").log_bytes == 0
+    assert s.lookup("C:\\a").size == 0
+    s.close()

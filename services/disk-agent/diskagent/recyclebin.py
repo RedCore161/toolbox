@@ -8,6 +8,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Protocol
 
+from send2trash import send2trash
+
 from diskagent import winapi
 
 _BITBUCKET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume"
@@ -41,10 +43,25 @@ class _SHQUERYRBINFO(ctypes.Structure):
 _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 _shell32.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SHQUERYRBINFO)]
 _shell32.SHQueryRecycleBinW.restype = ctypes.c_long
+_shell32.SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
+_shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+_kernel32.GetDriveTypeW.restype = wintypes.UINT
+
+_SHERB_QUIET = 0x7  # NOCONFIRMATION | NOPROGRESSUI | NOSOUND
+_E_UNEXPECTED = 0x8000FFFF  # what SHEmptyRecycleBinW returns for an already empty bin
+_DRIVE_FIXED = 3
 
 
 def _root(drive: str) -> str:
     return (ntpath.splitdrive(drive)[0] or drive.rstrip("\\")) + "\\"
+
+
+def _require_fixed_drive(root: str) -> None:
+    """Only local fixed drives have a Recycle Bin; network and removable drives delete permanently."""
+    if _kernel32.GetDriveTypeW(root) != _DRIVE_FIXED:
+        raise RecycleBinError(f"{root} has no Recycle Bin (not a local fixed drive)")
 
 
 def _bin_settings(root: str) -> tuple[int | None, bool]:
@@ -69,6 +86,7 @@ def _bin_settings(root: str) -> tuple[int | None, bool]:
 class WindowsRecycleBin:
     def status(self, drive: str) -> BinStatus:
         root = _root(drive)
+        _require_fixed_drive(root)
         info = _SHQUERYRBINFO()
         info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
         used = count = 0
@@ -87,7 +105,11 @@ class WindowsRecycleBin:
         return BinStatus(bytes=used, count=count, capacity=capacity, nuke_on_delete=nuke)
 
     def send(self, path: str) -> None:
-        raise NotImplementedError("implemented in Task 6")
+        _require_fixed_drive(_root(path))  # elsewhere Windows deletes permanently instead
+        send2trash(path)
 
     def empty(self, drive: str) -> None:
-        raise NotImplementedError("implemented in Task 6")
+        root = _root(drive)
+        hr = _shell32.SHEmptyRecycleBinW(None, root, _SHERB_QUIET)
+        if hr != 0 and not (hr & 0xFFFFFFFF == _E_UNEXPECTED and self.status(root).count == 0):
+            raise RecycleBinError(f"SHEmptyRecycleBinW failed for {root} (HRESULT 0x{hr & 0xFFFFFFFF:08X})")

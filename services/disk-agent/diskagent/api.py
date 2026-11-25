@@ -12,9 +12,9 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -22,6 +22,7 @@ from . import paths, winapi
 from .classify import Rules
 from .config import Config
 from .duplicates import find_duplicates, mark_duplicates
+from .jobs import Context, JobRunner, JobsBusy, PreflightError
 from .quickwins import all_files, quick_wins
 from .recyclebin import RecycleBin, RecycleBinError, WindowsRecycleBin
 from .scanner import scan
@@ -90,7 +91,7 @@ class ScanState:
 
 @dataclass
 class Services:
-    """Collaborators shared by the routes; later tasks add the job runner."""
+    """Collaborators shared by the routes."""
 
     config: Config
     bin: RecycleBin
@@ -98,6 +99,19 @@ class Services:
     scan_state: ScanState = field(default_factory=ScanState)
     gate: Gate = field(default_factory=Gate)
     _promote_lock: threading.Lock = field(default_factory=threading.Lock)
+    jobs: JobRunner = field(init=False)
+
+    def __post_init__(self) -> None:
+        cfg, st = self.config, self.scan_state
+        ctx = Context(config=cfg, store=self.store, history=self.history, bin=self.bin,
+                      rules=Rules(cfg.scan_roots, [str(cfg.repo_dir), str(cfg.data_dir)]),
+                      scan_busy=lambda: st.state in ("scanning", "hashing"), now=time.time)
+
+        def set_job_running(busy: bool) -> None:
+            with st.lock:  # same lock as start_scan: a scan and a job never both start
+                st.job_running = busy
+
+        self.jobs = JobRunner(ctx, on_busy=set_job_running)
 
     @property
     def scan_db(self) -> Path:
@@ -151,6 +165,12 @@ class Services:
 
 class ScanRequest(BaseModel):
     threshold_mb: int | None = Field(default=None, ge=MIN_THRESHOLD_MB)
+
+
+class JobRequest(BaseModel):
+    action: Literal["recycle", "zip", "move"]
+    paths: list[str] = Field(min_length=1)
+    destination: str | None = None
 
 
 @contextmanager
@@ -243,8 +263,12 @@ def start_scan(services: Services, threshold_mb: int | None) -> None:
 
 
 # ---- summary ----------------------------------------------------------------
+def _drive_root(config: Config) -> str:
+    return (ntpath.splitdrive(config.scan_roots[0])[0] or config.scan_roots[0]) + "\\"
+
+
 def _drive_info(config: Config) -> dict:
-    root = (ntpath.splitdrive(config.scan_roots[0])[0] or config.scan_roots[0]) + "\\"
+    root = _drive_root(config)
     try:
         usage = shutil.disk_usage(root)
         return {"root": root, "total": usage.total, "used": usage.used, "free": usage.free}
@@ -348,5 +372,52 @@ def create_app(config: Config, services: Services | None = None) -> FastAPI:
         if view is None:
             raise HTTPException(404, "folder not in the last scan")
         return asdict(view)
+
+    # ---- jobs -------------------------------------------------------------
+    @app.post("/jobs", status_code=201)
+    def post_job(body: JobRequest):
+        try:
+            job = svc.jobs.submit(body.action, body.paths, body.destination)
+        except PreflightError as exc:
+            return JSONResponse({"detail": "refused, nothing was changed",
+                                 "problems": [asdict(p) for p in exc.problems]}, status_code=409)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return asdict(job)
+
+    @app.get("/jobs")
+    def get_jobs():
+        return [asdict(j) for j in svc.jobs.list()]
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: str):
+        job = svc.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "no such job")
+        return asdict(job)
+
+    @app.post("/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        try:
+            return asdict(svc.jobs.cancel(job_id))
+        except KeyError:
+            raise HTTPException(404, "no such job") from None
+
+    @app.post("/recycle-bin/empty")
+    def empty_recycle_bin():
+        root = _drive_root(config)
+        try:
+            with svc.jobs.exclusive():
+                svc.bin.empty(root)
+                status = svc.bin.status(root)
+        except JobsBusy:
+            raise HTTPException(409, "a job is running, wait for it to finish") from None
+        except RecycleBinError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        return asdict(status)
+
+    @app.get("/history")
+    def get_history(limit: int = Query(200, ge=1, le=1000)):
+        return [asdict(e) for e in svc.history.list(limit)]
 
     return app

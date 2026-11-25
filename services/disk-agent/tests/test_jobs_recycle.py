@@ -1,0 +1,225 @@
+import os
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from diskagent.api import create_app
+from tests.conftest import TOKEN
+
+
+def wait_until(cond, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+def wait_finished(services, job_id):
+    wait_until(lambda: services.jobs.get(job_id).state not in ("queued", "running"))
+    wait_until(lambda: not services.scan_state.job_running)
+    return services.jobs.get(job_id)
+
+
+@pytest.fixture
+def api(tree):
+    with TestClient(create_app(tree.services.config, tree.services)) as c:
+        c.headers["X-Agent-Token"] = TOKEN
+        yield c
+
+
+class BlockingSend:
+    """Makes the fake bin's send() wait until released, to hold a job in the running state."""
+
+    def __init__(self, fake):
+        self.fake, self.started, self.release = fake, threading.Event(), threading.Event()
+        self._send = fake.send
+        fake.send = self
+
+    def __call__(self, path):
+        self.started.set()
+        assert self.release.wait(10)
+        self._send(path)
+
+
+def test_recycle_job_sends_and_updates_store(tree):
+    a = tree.write("proj/a.bin", 3000)
+    tree.write("proj/sub/b.bin", 4000)
+    tree.write("keep.bin", 500)
+    sub = str(tree.root / "proj" / "sub")
+    tree.scan()
+    svc = tree.services
+    job = svc.jobs.submit("recycle", [a, sub, a])
+    assert job.paths == [a, sub] and job.total_bytes == 7000 and len(job.id) == 32
+    job = wait_finished(svc, job.id)
+    assert job.state == "done" and job.done_bytes == 7000 and job.finished_at is not None
+    assert [(r.path, r.ok, r.target, r.before, r.after, r.error) for r in job.results] == [
+        (a, True, None, 3000, None, None), (sub, True, None, 4000, None, None)]
+    assert [c for c in svc.bin.calls if c[0] == "send"] == [("send", a), ("send", sub)]
+    store = svc.store()
+    try:
+        assert store.lookup(a) is None and store.lookup(sub) is None
+        assert store.lookup(str(tree.root / "proj")).size == 0
+        assert store.lookup(str(tree.root)).size == 500
+    finally:
+        store.close()
+    history = svc.history.list()
+    assert [(e.path, e.action, e.ok, e.before_bytes, e.target, e.after_bytes, e.job_id) for e in history] == [
+        (sub, "recycle", True, 4000, None, None, job.id), (a, "recycle", True, 3000, None, None, job.id)]
+    assert svc.jobs.list()[0].id == job.id and not svc.jobs.busy()
+
+
+def test_send_failure_recorded(tree):
+    a = tree.write("a.bin", 1000)
+    b = tree.write("b.bin", 2000)
+    tree.scan()
+    svc = tree.services
+    svc.bin.send_errors[a] = OSError("access denied")
+    job = wait_finished(svc, svc.jobs.submit("recycle", [a, b]).id)
+    assert job.state == "done"
+    assert [(r.path, r.ok, r.error) for r in job.results] == [(a, False, "access denied"), (b, True, None)]
+    store = svc.store()
+    try:
+        assert store.lookup(a) is not None and store.lookup(b) is None
+    finally:
+        store.close()
+    assert {(e.path, e.ok, e.error) for e in svc.history.list()} == {(a, False, "access denied"), (b, True, None)}
+
+
+def test_job_fails_when_every_item_fails(tree):
+    a = tree.write("a.bin", 1000)
+    tree.scan()
+    tree.services.bin.send_errors[a] = OSError("nope")
+    job = wait_finished(tree.services, tree.services.jobs.submit("recycle", [a]).id)
+    assert job.state == "failed"
+
+
+def test_jobs_api_409_payload(tree, api):
+    a = tree.write("a.bin", 1000)
+    gone = str(tree.root / "gone.bin")
+    tree.scan()
+    r = api.post("/jobs", json={"action": "recycle", "paths": [a, gone]})
+    assert r.status_code == 409
+    body = r.json()
+    assert body["detail"] and body["problems"] == [{"path": gone, "reason": "not found, rescan first"}]
+    assert api.get("/jobs").json() == []
+    assert not tree.services.scan_state.job_running
+    assert api.post("/jobs", json={"action": "recycle", "paths": []}).status_code == 422
+    assert api.post("/jobs", json={"action": "shred", "paths": [a]}).status_code == 422
+
+
+def test_jobs_api_roundtrip(tree, api):
+    a = tree.write("a.bin", 1000)
+    tree.scan()
+    r = api.post("/jobs", json={"action": "recycle", "paths": [a]})
+    assert r.status_code == 201
+    job = r.json()
+    assert set(job) == {"id", "action", "paths", "destination", "state", "done_bytes", "total_bytes",
+                        "current", "results", "created_at", "finished_at"}
+    wait_finished(tree.services, job["id"])
+    got = api.get(f"/jobs/{job['id']}").json()
+    assert got["state"] == "done" and got["results"][0]["ok"] is True
+    assert [j["id"] for j in api.get("/jobs").json()] == [job["id"]]
+    assert api.get("/jobs/nope").status_code == 404
+    assert api.post("/jobs/nope/cancel").status_code == 404
+    history = api.get("/history", params={"limit": 5}).json()
+    assert history[0]["path"] == a and history[0]["ok"] is True and history[0]["target"] is None
+
+
+def test_cancel_queued_and_running(tree):
+    a = tree.write("a.bin", 100)
+    b = tree.write("b.bin", 100)
+    c = tree.write("c.bin", 100)
+    tree.scan()
+    svc = tree.services
+    blocker = BlockingSend(svc.bin)
+    first = svc.jobs.submit("recycle", [a, b])
+    assert blocker.started.wait(10)
+    second = svc.jobs.submit("recycle", [c])
+    assert svc.jobs.cancel(second.id).state == "cancelled"
+    assert svc.jobs.get(second.id).finished_at is not None
+    svc.jobs.cancel(first.id)
+    blocker.release.set()
+    first = wait_finished(svc, first.id)
+    assert first.state == "cancelled"
+    assert [r.path for r in first.results] == [a]  # stopped before b
+    assert ("send", c) not in svc.bin.calls and ("send", b) not in svc.bin.calls
+
+
+def test_queued_job_is_rechecked_when_it_starts(tree):
+    a = tree.write("a.bin", 100)
+    b = tree.write("b.bin", 100)
+    tree.scan()
+    svc = tree.services
+    blocker = BlockingSend(svc.bin)
+    first = svc.jobs.submit("recycle", [a])
+    assert blocker.started.wait(10)
+    second = svc.jobs.submit("recycle", [b])
+    os.remove(b)  # changes while the job waits in the queue
+    blocker.release.set()
+    second = wait_finished(svc, second.id)
+    assert second.state == "failed"
+    assert [(r.path, r.ok, r.error) for r in second.results] == [(b, False, "not found, rescan first")]
+    assert ("send", b) not in svc.bin.calls
+    assert svc.jobs.get(first.id).state == "done"
+
+
+def test_job_blocks_scan_and_empty(tree, api):
+    a = tree.write("a.bin", 100)
+    tree.scan()
+    svc = tree.services
+    blocker = BlockingSend(svc.bin)
+    job = svc.jobs.submit("recycle", [a])
+    assert blocker.started.wait(10)
+    assert svc.scan_state.job_running and svc.jobs.busy()
+    assert api.post("/scan").status_code == 409
+    assert api.post("/recycle-bin/empty").status_code == 409
+    blocker.release.set()
+    wait_finished(svc, job.id)
+    assert not svc.scan_state.job_running
+
+
+def test_empty_recycle_bin(tree, api):
+    r = api.post("/recycle-bin/empty")
+    assert r.status_code == 200
+    assert r.json() == {"bytes": 0, "count": 0, "capacity": 100 * 1024 ** 2, "nuke_on_delete": False}
+    drive = os.path.splitdrive(str(tree.root))[0] + "\\"
+    assert ("empty", drive) in tree.services.bin.calls
+
+
+def test_windows_bin_refuses_drives_without_a_bin(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from diskagent import recyclebin
+    from diskagent.recyclebin import RecycleBinError, WindowsRecycleBin
+
+    sent = []
+    monkeypatch.setattr(recyclebin, "_kernel32", SimpleNamespace(GetDriveTypeW=lambda root: 4))  # remote
+    monkeypatch.setattr(recyclebin, "send2trash", sent.append)
+    f = tmp_path / "x.bin"
+    f.write_bytes(b"x")
+    with pytest.raises(RecycleBinError, match="no Recycle Bin"):
+        WindowsRecycleBin().send(str(f))
+    with pytest.raises(RecycleBinError, match="no Recycle Bin"):
+        WindowsRecycleBin().status(str(f))
+    assert sent == [] and f.exists()
+
+
+def test_windows_bin_empty_of_an_empty_bin_is_ok(monkeypatch):
+    from types import SimpleNamespace
+
+    from diskagent import recyclebin
+    from diskagent.recyclebin import BinStatus, RecycleBinError, WindowsRecycleBin
+
+    calls = []
+    monkeypatch.setattr(recyclebin, "_shell32", SimpleNamespace(
+        SHEmptyRecycleBinW=lambda hwnd, root, flags: calls.append((root, flags)) or -2147418113))  # E_UNEXPECTED
+    monkeypatch.setattr(WindowsRecycleBin, "status", lambda self, drive: BinStatus(0, 0, 100, False))
+    WindowsRecycleBin().empty("C:\\")
+    assert calls == [("C:\\", 7)]
+    monkeypatch.setattr(WindowsRecycleBin, "status", lambda self, drive: BinStatus(10, 1, 100, False))
+    with pytest.raises(RecycleBinError, match="0x8000FFFF"):
+        WindowsRecycleBin().empty("C:\\")
