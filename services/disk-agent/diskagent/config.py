@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
@@ -16,7 +16,7 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class Config:
-    token: str
+    token: str = field(repr=False)  # secrets stay out of repr() and logs
     port: int
     scan_roots: tuple[str, ...]
     threshold_mb: int
@@ -27,7 +27,7 @@ class Config:
     synology_share: str
     synology_folder: str
     synology_user: str
-    synology_password: str
+    synology_password: str = field(repr=False)
 
     @property
     def threshold_bytes(self) -> int:

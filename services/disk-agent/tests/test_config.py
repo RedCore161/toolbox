@@ -36,6 +36,15 @@ def test_defaults(tmp_path):
     assert config.data_dir.name == "toolbox-disk-agent"
 
 
+def test_repr_hides_secrets(tmp_path):
+    env = write_env(tmp_path, "DISK_AGENT_TOKEN=tok-Secret-123\nSYNOLOGY_PASSWORD=pw-Secret-456\n")
+    config = load_config(env, environ={})
+    assert config.token == "tok-Secret-123" and config.synology_password == "pw-Secret-456"
+    for text in (repr(config), str(config), repr([config])):
+        assert "tok-Secret-123" not in text and "pw-Secret-456" not in text
+    assert "synology_user='CHANGE_ME'" in repr(config)  # the rest is still shown
+
+
 def test_missing_token_raises(tmp_path):
     env = write_env(tmp_path, "DISK_AGENT_TOKEN=\n")
     with pytest.raises(ConfigError):

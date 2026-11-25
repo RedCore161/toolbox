@@ -1,15 +1,16 @@
 import subprocess
-from types import SimpleNamespace
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
 
-from diskagent import destinations
+from diskagent import destinations, winapi
 from diskagent.api import create_app
 from diskagent.destinations import NOT_CONFIGURED, Destination, DestinationError
 from tests.conftest import TOKEN, make_config, make_services
 
-SECRET = "s3cr3t-Pa55"
+SECRET = "pa\\ss'w\"rd-S3cret"  # a backslash and both quote kinds: escaped differently by repr()
+FORMS = (SECRET, repr(SECRET)[1:-1], SECRET.replace("\\", "\\\\"))
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +20,15 @@ def fresh_cache():
     destinations.clear_cache()
 
 
+@pytest.fixture(autouse=True)
+def no_child_processes(monkeypatch):
+    def no_run(*args, **kwargs):
+        raise AssertionError("no child process may be started (its command line would show the password)")
+
+    monkeypatch.setattr(subprocess, "run", no_run)
+    monkeypatch.setattr(subprocess, "Popen", no_run)
+
+
 def configured(tmp_path, **overrides):
     values = dict(synology_host="nas", synology_share="archive", synology_folder="toolbox-cleanup",
                   synology_user="leo", synology_password=SECRET)
@@ -26,116 +36,159 @@ def configured(tmp_path, **overrides):
     return make_config(tmp_path, **values)
 
 
-class FakeRun:
-    """Stands in for subprocess.run; records each call's arguments."""
+class FakeConnect:
+    """Stands in for winapi.add_connection; records each call."""
 
-    def __init__(self, returncode=0, stdout="", stderr="", raises=None):
+    def __init__(self, code=0, raises=None):
         self.calls = []
-        self.result = SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+        self.code = code
         self.raises = raises
 
-    def __call__(self, args, **kwargs):
-        self.calls.append((list(args), kwargs))
+    def __call__(self, remote, user, password):
+        self.calls.append((remote, user, password))
         if self.raises is not None:
             raise self.raises
-        return self.result
+        return self.code
 
 
-def never_run(*args, **kwargs):
-    raise AssertionError("net use must not run")
+def never_connect(*args):
+    raise AssertionError("must not connect")
+
+
+def assert_clean(text):
+    for form in FORMS:
+        assert form not in text
 
 
 def test_synology_placeholder_unavailable(tmp_path):
     config = make_config(tmp_path)  # the CHANGE_ME defaults
-    assert destinations.list_destinations(config, run=never_run) == [
+    assert destinations.list_destinations(config, connect=never_connect) == [
         Destination("synology", "Synology", r"\\synology.local\archive\toolbox-cleanup", False, NOT_CONFIGURED)]
     assert NOT_CONFIGURED == "not configured: set SYNOLOGY_* in .env"
     for field in ("synology_host", "synology_share", "synology_user", "synology_password"):
         for value in ("", "CHANGE_ME"):
-            [d] = destinations.list_destinations(configured(tmp_path, **{field: value}), run=never_run)
+            [d] = destinations.list_destinations(configured(tmp_path, **{field: value}), connect=never_connect)
             assert (d.available, d.reason) == (False, NOT_CONFIGURED), field
     with pytest.raises(DestinationError, match="^not configured: set SYNOLOGY_\\* in .env$"):
-        destinations.resolve(make_config(tmp_path), "synology", run=never_run)
+        destinations.resolve(make_config(tmp_path), "synology", connect=never_connect)
 
 
-def test_net_use_called_without_logging_password(tmp_path):
+def test_connect_passes_credentials_without_leaking_them(tmp_path):
     config = configured(tmp_path)
-    run = FakeRun(returncode=2, stdout="",
-                  stderr=f"System error 86 has occurred.\r\n\r\nThe specified network password ({SECRET}) "
-                         "is not correct.\r\n")
-    [d] = destinations.list_destinations(config, run=run)
-    [(args, kwargs)] = run.calls
-    assert args == ["net", "use", r"\\nas\archive", SECRET, "/user:leo", "/persistent:no"]
-    assert kwargs.get("shell", False) is False
+    connect = FakeConnect(code=86)  # ERROR_INVALID_PASSWORD
+    [d] = destinations.list_destinations(config, connect=connect)
+    assert connect.calls == [(r"\\nas\archive", "leo", SECRET)]
     assert d.path == r"\\nas\archive\toolbox-cleanup" and d.available is False
-    assert d.reason.startswith("not reachable: System error 86 has occurred.")
-    assert SECRET not in d.reason and "***" in d.reason
+    assert d.reason == f"not reachable: {winapi.error_text(86)}"
+    assert_clean(d.reason)
+    assert_clean(repr(d))
 
-    # an exception from run (whose text holds the command line) never leaks the password either
-    for raised in (subprocess.TimeoutExpired(args, 30), subprocess.CalledProcessError(2, args, SECRET, SECRET),
-                   OSError(f"can't start {args}")):
+    # an exception from the connect never contributes its text (it could hold the credentials)
+    for raised in (OSError(f"can't connect with {SECRET!r}"), ValueError([SECRET]), RuntimeError(SECRET)):
         destinations.clear_cache()
         with pytest.raises(DestinationError) as exc:
-            destinations.resolve(config, "synology", run=FakeRun(raises=raised))
+            destinations.resolve(config, "synology", connect=FakeConnect(raises=raised))
         message = str(exc.value)
-        assert message.startswith("not reachable: ") and SECRET not in message
+        assert message == f"not reachable: the connection couldn't be started ({type(raised).__name__})"
         assert exc.value.__context__ is None and exc.value.__cause__ is None  # no traceback leak
-    assert SECRET not in repr(d)
 
 
-def test_net_use_1219_ok(tmp_path, monkeypatch):
+def test_connect_timeout(tmp_path, monkeypatch):
+    assert destinations._timed_out() == "not reachable: the NAS didn't answer within 60 s"
+    monkeypatch.setattr(destinations, "CONNECT_TIMEOUT", 0.05)
+    release = threading.Event()
+
+    def hangs(remote, user, password):
+        release.wait(5)
+        return 0
+
+    try:
+        with pytest.raises(DestinationError) as exc:
+            destinations.resolve(configured(tmp_path), "synology", connect=hangs)
+    finally:
+        release.set()
+    assert str(exc.value) == destinations._timed_out()
+    assert_clean(str(exc.value))
+
+
+def test_connect_1219_ok(tmp_path, monkeypatch):
     config = configured(tmp_path)
-    conflict = dict(returncode=2, stderr="System error 1219 has occurred.\r\n\r\nMultiple connections to a server "
-                                          "or shared resource by the same user ... are not allowed.\r\n")
     monkeypatch.setattr(destinations, "_reachable", lambda path: path == r"\\nas\archive")
-    run = FakeRun(**conflict)
-    assert destinations.resolve(config, "synology", run=run) == r"\\nas\archive\toolbox-cleanup"
-    [d] = destinations.list_destinations(config, run=run)
+    connect = FakeConnect(code=1219)  # ERROR_SESSION_CREDENTIAL_CONFLICT
+    assert destinations.resolve(config, "synology", connect=connect) == r"\\nas\archive\toolbox-cleanup"
+    [d] = destinations.list_destinations(config, connect=connect)
     assert (d.available, d.reason) == (True, "")
-    assert len(run.calls) == 1  # cached
+    assert len(connect.calls) == 1  # cached
 
     destinations.clear_cache()
     monkeypatch.setattr(destinations, "_reachable", lambda path: False)
-    with pytest.raises(DestinationError, match="^not reachable: System error 1219"):
-        destinations.resolve(config, "synology", run=FakeRun(**conflict))
+    with pytest.raises(DestinationError, match="^not reachable: already connected with other credentials$"):
+        destinations.resolve(config, "synology", connect=FakeConnect(code=1219))
+
+
+def test_connect_failure_codes(tmp_path):
+    config = configured(tmp_path)
+    for code, text in ((53, winapi.error_text(53)), (99999, "Windows error 99999")):
+        destinations.clear_cache()
+        [d] = destinations.list_destinations(config, connect=FakeConnect(code=code))
+        assert (d.available, d.reason) == (False, f"not reachable: {text}")
+    assert winapi.error_text(99999) == "Windows error 99999"
 
 
 def test_connect_success_is_cached_for_60_seconds(tmp_path, monkeypatch):
     config = configured(tmp_path, synology_folder="")
     clock = [1000.0]
     monkeypatch.setattr(destinations, "_clock", lambda: clock[0])
-    run = FakeRun(returncode=0)
-    assert destinations.resolve(config, "synology", run=run) == r"\\nas\archive"
+    connect = FakeConnect(code=0)
+    assert destinations.resolve(config, "synology", connect=connect) == r"\\nas\archive"
     clock[0] += 59
-    destinations.resolve(config, "synology", run=run)
-    assert len(run.calls) == 1
+    destinations.resolve(config, "synology", connect=connect)
+    assert len(connect.calls) == 1
     clock[0] += 2
-    destinations.resolve(config, "synology", run=run)
-    assert len(run.calls) == 2
+    destinations.resolve(config, "synology", connect=connect)
+    assert len(connect.calls) == 2
 
-    failing = FakeRun(returncode=2, stderr="System error 53 has occurred.\r\n\r\nThe network path was not found.")
+    failing = FakeConnect(code=53)
     clock[0] += 61
     for _ in range(2):  # a failure is cached too
-        with pytest.raises(DestinationError, match="^not reachable: System error 53 has occurred. "
-                                                   "The network path was not found.$"):
-            destinations.resolve(config, "synology", run=failing)
+        with pytest.raises(DestinationError, match="^not reachable: "):
+            destinations.resolve(config, "synology", connect=failing)
     assert len(failing.calls) == 1
+
+
+def test_scrub_catches_escaped_forms():
+    text = f"Command '{['x', SECRET]}' failed: {SECRET} / {SECRET.replace(chr(92), chr(92) * 2)}"
+    cleaned = destinations._scrub(text, SECRET)
+    assert_clean(cleaned)
+    assert cleaned.startswith("Command '['x', '***']' failed: *** / ***")
+
+
+def test_default_connect_is_the_windows_api(tmp_path, monkeypatch):
+    connect = FakeConnect(code=0)
+    monkeypatch.setattr(winapi, "add_connection", connect)
+    [d] = destinations.list_destinations(configured(tmp_path))  # no seam: the real default path
+    assert d.available is True and connect.calls == [(r"\\nas\archive", "leo", SECRET)]
+
+
+def test_add_connection_binding():
+    """The real WNetAddConnection2W call: an empty share name fails at once (ERROR_BAD_NET_NAME), no network."""
+    assert winapi.add_connection("", "nobody", "x") == 67
 
 
 def test_resolve_folder_paths(tmp_path):
     config = make_config(tmp_path)
-    assert destinations.resolve(config, "D:\\Backup\\", run=never_run) == "D:\\Backup"
-    assert destinations.resolve(config, r"\\server\share\x", run=never_run) == r"\\server\share\x"
+    assert destinations.resolve(config, "D:\\Backup\\", connect=never_connect) == "D:\\Backup"
+    assert destinations.resolve(config, r"\\server\share\x", connect=never_connect) == r"\\server\share\x"
     for bad in ("Backup", "C:Backup", "\\Backup", "..\\x"):
         with pytest.raises(DestinationError, match="^must be an absolute folder path$"):
-            destinations.resolve(config, bad, run=never_run)
+            destinations.resolve(config, bad, connect=never_connect)
     for missing in (None, "", "  "):
         with pytest.raises(DestinationError, match="^no destination given$"):
-            destinations.resolve(config, missing, run=never_run)
+            destinations.resolve(config, missing, connect=never_connect)
 
 
 def test_destinations_endpoint(tmp_path, monkeypatch):
-    monkeypatch.setattr(subprocess, "run", never_run)
+    monkeypatch.setattr(winapi, "add_connection", never_connect)
     services = make_services(tmp_path)
     with TestClient(create_app(services.config, services)) as api:
         api.headers["X-Agent-Token"] = TOKEN

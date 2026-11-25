@@ -57,3 +57,31 @@ def volume_guid(root: str) -> str:
         return ""
     m = re.search(r"\{[0-9A-Fa-f-]+\}", buf.value)
     return m.group(0) if m else ""
+
+
+class _NETRESOURCEW(ctypes.Structure):
+    _fields_ = [("dwScope", wintypes.DWORD), ("dwType", wintypes.DWORD), ("dwDisplayType", wintypes.DWORD),
+                ("dwUsage", wintypes.DWORD), ("lpLocalName", wintypes.LPWSTR), ("lpRemoteName", wintypes.LPWSTR),
+                ("lpComment", wintypes.LPWSTR), ("lpProvider", wintypes.LPWSTR)]
+
+
+_RESOURCETYPE_DISK = 1
+_mpr = ctypes.WinDLL("mpr")
+_mpr.WNetAddConnection2W.argtypes = [ctypes.POINTER(_NETRESOURCEW), wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                     wintypes.DWORD]
+_mpr.WNetAddConnection2W.restype = wintypes.DWORD
+
+
+def add_connection(remote: str, user: str, password: str) -> int:
+    """Connect `\\\\host\\share` with these credentials, without a drive letter or a child process
+    (WNetAddConnection2W, not remembered). Returns the Windows error code (0 = connected)."""
+    resource = _NETRESOURCEW()
+    resource.dwType = _RESOURCETYPE_DISK
+    resource.lpRemoteName = remote
+    return int(_mpr.WNetAddConnection2W(ctypes.byref(resource), password, user, 0))
+
+
+def error_text(code: int) -> str:
+    """The system's message for a Windows error code, or 'Windows error N'."""
+    text = " ".join(ctypes.FormatError(code).split()).rstrip(".")
+    return text if text and not text.startswith("<no description") else f"Windows error {code}"
