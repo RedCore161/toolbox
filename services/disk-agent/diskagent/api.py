@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import archive, paths, winapi  # importing archive registers the "zip" action
+from . import archive, destinations, mover, paths, winapi  # archive and mover register "zip" and "move"
 from .classify import Rules
 from .config import Config
 from .duplicates import find_duplicates, mark_duplicates
@@ -400,6 +400,10 @@ def create_app(config: Config, services: Services | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return asdict(job)
+
+    @app.get("/destinations")
+    def get_destinations():
+        return [asdict(d) for d in destinations.list_destinations(config)]
 
     @app.get("/jobs")
     def get_jobs():

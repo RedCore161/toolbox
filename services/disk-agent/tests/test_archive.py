@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from diskagent import archive
+from diskagent import archive, manifest
 from diskagent.api import create_app
 from diskagent.archive import HAS_LINKS, VerifyError, estimate, zip_target
 from diskagent.jobs import ItemRefused, PreflightError, Problem
@@ -291,8 +291,8 @@ def test_links_and_cloud_files_refused(ztree, tmp_path, monkeypatch):
     plain = ztree.root / "plain"
     ztree.write("plain/a.txt", 100)
     ztree.scan()
-    real = archive._attrs
-    monkeypatch.setattr(archive, "_attrs", lambda st: 0x400000 if st.st_size == 123 else real(st))
+    real = manifest.attrs
+    monkeypatch.setattr(manifest, "attrs", lambda st: 0x400000 if st.st_size == 123 else real(st))
 
     svc = ztree.services
     with pytest.raises(PreflightError) as exc:
