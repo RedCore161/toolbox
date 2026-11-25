@@ -189,12 +189,20 @@ class Store:
             self._db.commit()
 
     def apply_added(self, row: FileRow) -> None:
+        """A file appeared (or changed). A file already in the store adjusts its folders by the difference."""
         threshold = self.meta().get("threshold_bytes", 0)
+        k = paths.key(row.path)
+        log = row.size if row.type == "log" else 0
         with self._lock:
+            old = self._db.execute("SELECT size, type FROM files WHERE key=?", (k,)).fetchone()
+            d_size, d_count, d_log = row.size, 1, log
+            if old:
+                d_size, d_count, d_log = row.size - old[0], 0, log - (old[0] if old[1] == "log" else 0)
             if row.size >= threshold:
                 self.add_files([row])
-            self._adjust_ancestors(row.path, row.size, 1, row.mtime,
-                                   d_log=row.size if row.type == "log" else 0)
+            elif old:
+                self._db.execute("DELETE FROM files WHERE key=?", (k,))
+            self._adjust_ancestors(row.path, d_size, d_count, row.mtime, d_log=d_log)
             self._db.commit()
 
     def set_duplicates(self, groups: list[list[str]]) -> None:

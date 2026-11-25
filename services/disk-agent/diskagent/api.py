@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import paths, winapi
+from . import archive, paths, winapi  # importing archive registers the "zip" action
 from .classify import Rules
 from .config import Config
 from .duplicates import find_duplicates, mark_duplicates
@@ -171,6 +171,10 @@ class JobRequest(BaseModel):
     action: Literal["recycle", "zip", "move"]
     paths: list[str] = Field(min_length=1)
     destination: str | None = None
+
+
+class EstimateRequest(BaseModel):
+    paths: list[str] = Field(min_length=1)
 
 
 @contextmanager
@@ -374,6 +378,18 @@ def create_app(config: Config, services: Services | None = None) -> FastAPI:
         return asdict(view)
 
     # ---- jobs -------------------------------------------------------------
+    @app.post("/estimate")
+    def post_estimate(body: EstimateRequest):
+        """Expected zip sizes; read-only, reads the disk only (never the scan store)."""
+        try:
+            result = archive.estimate_batch(svc.jobs.ctx, body.paths)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, f"not found, rescan first: {exc.filename}") from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        result["items"] = [asdict(e) for e in result["items"]]
+        return result
+
     @app.post("/jobs", status_code=201)
     def post_job(body: JobRequest):
         try:

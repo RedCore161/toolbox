@@ -3,9 +3,9 @@
 Nothing from the UI is trusted. `JobRunner.submit` runs the action's preflight before queueing, and the
 worker runs it again when the job leaves the queue (an earlier job may have changed the disk or the bin).
 
-Adding an action (Tasks 7/8):
+Adding an action (Tasks 7/8) -- in the action's own module, which api.py imports so it registers:
 
-    ACTIONS["zip"] = zip_item    # (ctx, job, path, on_bytes, cancel) -> ItemResult
+    ACTIONS["zip"] = zip_and_replace    # (ctx, job, path, on_bytes, cancel) -> ItemResult
     PREFLIGHT["zip"] = lambda ctx, paths, destination: collect(ctx, paths, preflight_zip)
 
 `collect` refuses while a scan runs, reduces the selection to top-level paths, runs the common checks
@@ -19,8 +19,9 @@ for space checks, things grow. A check that needs the destination is wrapped:
 An action handles one top-level path. It reports progress within the item via `on_bytes(bytes_done)`,
 should stop early when `cancel` is set, and may raise (the item is then recorded as failed with the
 exception text). After an ok item the runner removes `path` from the scan store and, if
-`ItemResult.target` is a file inside a scanned root (e.g. the zip written next to the original), adds it.
-Every item gets a history entry.
+`ItemResult.target` is a file inside a scanned root (e.g. the zip written next to the original), adds it
+(`update_store`; an action that fails after writing its target calls it itself). Every item gets a
+history entry.
 """
 from __future__ import annotations
 
@@ -498,7 +499,7 @@ class JobRunner:
             job.results.append(result)
             job.done_bytes = base + size
             if result.ok:
-                self._update_store(result)
+                update_store(self.ctx, result.path, result.target)
             self.ctx.history.add(HistoryEntry(self.ctx.now(), job.id, job.action, path, result.target,
                                               result.before, result.after, result.ok, result.error))
         if cancel.is_set():
@@ -508,33 +509,39 @@ class JobRunner:
         else:
             job.state = "done"
 
-    def _update_store(self, result: ItemResult) -> None:
-        """Keep the scan store in step with the disk; a failure here only makes the store stale."""
-        try:
-            store = self.ctx.store()
-        except Exception:  # noqa: BLE001
-            return
-        if store is None:
-            return
-        try:
-            store.apply_removed(result.path)
-            if result.target:
-                added = self._added_row(store, result.target)
-                if added is not None:
-                    store.apply_added(added)
-        except Exception:  # noqa: BLE001 - the next preflight refuses stale items ("rescan first")
-            pass
-        finally:
-            store.close()
 
-    def _added_row(self, store: Store, target: str) -> FileRow | None:
-        if not any(is_within(target, root) for root in store.meta().get("roots", [])):
-            return None
-        try:
-            st = os.stat(extended(target))
-        except OSError:
-            return None
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        safety = self.ctx.rules.classify_file(target, st.st_mtime, self.ctx.now())
-        return FileRow(target, st.st_size, st.st_mtime, st.st_atime, file_type(target), safety.tag, safety.reason)
+# ---- scan store upkeep --------------------------------------------------------
+def update_store(ctx: Context, path: str, target: str | None) -> None:
+    """Keep the scan store in step with the disk after an item: `path` is gone, `target` (a file) exists.
+
+    Opens and closes the store itself (never call it while holding one). A failure here only makes the
+    store stale; the next preflight refuses stale items ("rescan first")."""
+    try:
+        store = ctx.store()
+    except Exception:  # noqa: BLE001
+        return
+    if store is None:
+        return
+    try:
+        store.apply_removed(path)
+        if target:
+            added = _added_row(ctx, store, target)
+            if added is not None:
+                store.apply_added(added)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        store.close()
+
+
+def _added_row(ctx: Context, store: Store, target: str) -> FileRow | None:
+    if not any(is_within(target, root) for root in store.meta().get("roots", [])):
+        return None
+    try:
+        st = os.stat(extended(target))
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    safety = ctx.rules.classify_file(target, st.st_mtime, ctx.now())
+    return FileRow(target, st.st_size, st.st_mtime, st.st_atime, file_type(target), safety.tag, safety.reason)

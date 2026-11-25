@@ -99,6 +99,20 @@ def test_apply_added(store):
     assert store.lookup("C:\\a\\c").size == 410 * MB
 
 
+def test_apply_added_existing_key_adjusts_by_the_difference(store):
+    store.apply_added(fr("C:\\a\\c\\new.log", 300 * MB, type="log"))
+    store.apply_added(fr("C:\\A\\C\\NEW.LOG", 350 * MB, type="log"))  # same file again, grown
+    assert store.lookup("C:\\a\\c").size == 450 * MB
+    assert store.lookup("C:\\a\\c").file_count == 2
+    assert store.lookup("C:\\a").size == 1250 * MB
+    assert store.lookup("C:\\a").log_bytes == 350 * MB
+    assert store.lookup("C:\\a\\c\\new.log").size == 350 * MB
+    store.apply_added(fr("C:\\a\\c\\new.log", 10 * MB, type="log"))  # shrank below the threshold
+    assert store.lookup("C:\\a\\c\\new.log") is None
+    assert store.lookup("C:\\a\\c").size == 110 * MB and store.lookup("C:\\a\\c").file_count == 2
+    assert store.lookup("C:\\a").log_bytes == 10 * MB
+
+
 def test_lookup_is_case_insensitive(store):
     assert store.lookup("c:\\A\\B\\MOVIE.MP4").path == "C:\\a\\b\\movie.mp4"
     assert store.lookup("C:\\A\\B\\").path == "C:\\a\\b"
