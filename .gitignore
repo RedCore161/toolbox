@@ -5,3 +5,4 @@ backend/media/
 backend/staticfiles/
 .superpowers/
 docs/superpowers/
+services/disk-agent/.venv/
