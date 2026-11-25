@@ -225,6 +225,12 @@
           <button class="btn icon" id="tr-play" title="Play / pause (Space)" aria-label="Play" disabled>▶</button>
           <button class="btn ghost icon" id="tr-stop" title="Stop and return to start (Home)" aria-label="Stop" disabled>■</button>
           <button class="btn ghost icon" id="tr-loop" title="Loop the selection (L). Drag on the waveforms or the ruler to select." aria-pressed="false" disabled>⟲</button>
+          <div class="row edit-tools">
+            <button class="btn ghost small" id="tr-move" aria-pressed="false" disabled title="Move mode (M): drag parts of a track left and right">Move</button>
+            <button class="btn ghost small" id="tr-split" disabled title="Split the highlighted track at the playhead (C)">Split</button>
+            <button class="btn ghost icon small" id="tr-undo" disabled title="Undo (Ctrl+Z)" aria-label="Undo">↶</button>
+            <button class="btn ghost icon small" id="tr-redo" disabled title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
+          </div>
           <span class="clock" id="tr-time">0:00.0 / 0:00.0</span>
           <div class="meter master-meter" title="Master level" aria-hidden="true"><div id="tr-level"></div></div>
           <label class="inline" title="Master volume">Master <input type="range" id="tr-master" min="0" max="1.5" step="0.01" value="1"></label>
@@ -245,14 +251,18 @@
             <div class="lanes-inner" id="lanes-inner">
               <canvas class="ruler" id="ruler" title="Click to seek, drag to select and loop"></canvas>
               <div class="loop-region" id="loop-region" hidden></div>
+              <div class="snap-line" id="snap-line" hidden></div>
               <div class="playhead" id="playhead"></div>
             </div>
           </div>
         </div>
         <p class="hint studio-keys" id="studio-keys" hidden>
-          <span>Drag on the waveforms to select a part</span>
+          <span>Drag on the waveforms to select a time range</span>
           <span><kbd>X</kbd> cut it out of all tracks</span>
-          <span><kbd>Ctrl</kbd>+<kbd>Z</kbd> undo</span>
+          <span><kbd>C</kbd> split the highlighted track at the playhead</span>
+          <span><kbd>M</kbd> move mode: drag parts (they snap, never overlap)</span>
+          <span><kbd>Del</kbd> remove the clicked part</span>
+          <span><kbd>Ctrl</kbd>+<kbd>Z</kbd> undo, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redo</span>
           <span><kbd>Esc</kbd> clear the selection</span>
           <span><kbd>L</kbd> loop it</span>
           <span><kbd>↑</kbd> <kbd>↓</kbd> highlighted track louder / quieter by 5% (click a track to highlight it)</span>

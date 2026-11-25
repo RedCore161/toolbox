@@ -261,10 +261,10 @@ code { font-family: var(--mono); font-size: .92em; }
 .transport #tr-play:disabled { background: var(--surface); color: var(--text); border-color: var(--border); }
 .transport [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .clock { font: 14px var(--mono); font-variant-numeric: tabular-nums; min-width: 15ch; padding: 0 4px; }
-.master-meter { flex: 0 1 120px; min-width: 60px; }
+.master-meter { flex: 0 1 70px; min-width: 40px; }
 .master-meter div.clip { background: var(--danger); }
 label.inline { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
-label.inline input { width: 90px; }
+label.inline input { width: 70px; }
 .zoom { gap: 2px; margin-left: auto; }
 
 .overview {
@@ -321,6 +321,11 @@ label.inline input { width: 90px; }
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   border-left: 1px solid var(--accent); border-right: 1px solid var(--accent);
 }
+.snap-line {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 0; margin-left: -1px; pointer-events: none; z-index: 3;
+  border-left: 2px dashed var(--accent);
+}
+.edit-tools { gap: 2px; }
 /* A selection that isn't looping: lighter fill, dashed edges. */
 .loop-region.off {
   background: color-mix(in srgb, var(--accent) 9%, transparent);

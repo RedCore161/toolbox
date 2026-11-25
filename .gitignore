@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 backend/media/
 backend/staticfiles/
+.superpowers/
+docs/superpowers/

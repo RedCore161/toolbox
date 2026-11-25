@@ -52,6 +52,8 @@ const studio = {
     keys: $("#studio-keys"),
     playhead: $("#playhead"),
     loopRegion: $("#loop-region"),
+    snapLine: $("#snap-line"),
+    moveBtn: $("#tr-move"),
     play: $("#tr-play"),
     stop: $("#tr-stop"),
     loopBtn: $("#tr-loop"),
@@ -179,6 +181,7 @@ function buildTrackDom(t) {
   t.lane = lane;
   t.canvas = lane.querySelector("canvas");
   t.canvas.addEventListener("pointerdown", laneDrag);
+  t.canvas.addEventListener("pointermove", (e) => { if (!e.buttons) laneHover(e); });
   btn("download").addEventListener("click", async (e) => {
     if (!isEdited(t)) return;
     // The file behind the link is the original: download what the track plays now.
@@ -321,7 +324,8 @@ function syncDom() {
   studio.el.keys.hidden = !any;
   studio.el.empty.hidden = any;
   const can = playable();
-  for (const b of [studio.el.play, studio.el.stop, studio.el.loopBtn, studio.el.exportBtn, studio.el.voiceMsgBtn]) b.disabled = !can;
+  for (const b of [studio.el.play, studio.el.stop, studio.el.loopBtn, studio.el.exportBtn, studio.el.voiceMsgBtn,
+    studio.el.moveBtn, $("#tr-split"), $("#tr-undo"), $("#tr-redo")]) b.disabled = !can;
   studio.el.loopBtn.disabled = !can || studio.loop.end <= studio.loop.start;
   if (can && !studio.fitted) {
     studio.fitted = true;
@@ -689,21 +693,59 @@ function drawLane(t) {
     return;
   }
   const start = studio.el.lanes.scrollLeft / studio.pps;
-  if (t.view === "spec") return drawSpectrogram(t, g, start, w, h);
-
+  const end = start + w / studio.pps;
   const color = cssVar(t.color);
+  const accent = cssVar("--accent");
+  // Show part boundaries only once a track has been edited; a single untouched clip looks like before.
+  const framed = isEdited(t) || studio.moveMode;
+  g.fillStyle = cssVar("--grid");
+  g.fillRect(0, Math.round(h / 2), w, 1);
+  for (const c of t.clips) {
+    if (clipEnd(c) <= start || c.start >= end) continue;
+    const x0 = (c.start - start) * studio.pps, x1 = (clipEnd(c) - start) * studio.pps;
+    const selected = studio.clipSel?.clip === c;
+    if (framed || selected) {
+      g.save();
+      g.beginPath();
+      g.roundRect(x0 + 0.5, 1.5, Math.max(1, x1 - x0 - 1), h - 3, 4);
+      g.globalAlpha = selected ? 0.22 : 0.1;
+      g.fillStyle = selected ? accent : color;
+      g.fill();
+      g.globalAlpha = selected ? 1 : 0.55;
+      g.lineWidth = selected ? 2 : 1;
+      g.strokeStyle = selected ? accent : color;
+      g.stroke();
+      g.restore();
+    }
+    g.save();
+    g.beginPath();
+    g.rect(Math.max(0, x0), 0, Math.min(w, x1) - Math.max(0, x0), h);
+    g.clip();
+    if (t.view === "spec") drawClipSpectrogram(t, c, g, x0, x1, h);
+    else drawClipWave(t, c, g, start, Math.max(0, Math.floor(x0)), Math.min(w, Math.ceil(x1)), h, color);
+    g.restore();
+  }
+  if (t.view === "spec" && !(t.spec instanceof HTMLCanvasElement)) {
+    g.fillStyle = cssVar("--muted");
+    g.font = "13px system-ui, sans-serif";
+    g.fillText(`Computing spectrogram… ${Math.round((t.specProgress ?? 0) * 100)}%`, 12, h / 2 + 4);
+  }
+}
+
+/** Waveform of clip `c` for screen pixels [xa, xb) (view starting at timeline time `start`). */
+function drawClipWave(t, c, g, start, xa, xb, h, color) {
   const sr = t.buffer.sampleRate;
   const spp = sr / studio.pps; // samples per pixel
   const mid = h / 2;
   const amp = mid - 3;
-  g.fillStyle = cssVar("--grid");
-  g.fillRect(0, Math.round(mid), w, 1);
   g.fillStyle = color;
-  const channels = Array.from({ length: t.buffer.numberOfChannels }, (_, c) => t.buffer.getChannelData(c));
-  for (let x = 0; x < w; x++) {
-    const s0 = Math.floor((start + x / studio.pps) * sr);
-    if (s0 >= t.buffer.length) break;
-    const s1 = Math.min(t.buffer.length, Math.max(s0 + 1, Math.floor(s0 + spp)));
+  const channels = Array.from({ length: t.buffer.numberOfChannels }, (_, ch) => t.buffer.getChannelData(ch));
+  const clipFirst = Math.floor(c.offset * sr), clipLast = Math.min(t.buffer.length, Math.ceil((c.offset + c.length) * sr));
+  for (let x = xa; x < xb; x++) {
+    const time = start + x / studio.pps; // timeline time at this pixel
+    const s0 = Math.max(clipFirst, Math.floor((c.offset + time - c.start) * sr));
+    const s1 = Math.min(clipLast, Math.max(s0 + 1, Math.floor((c.offset + time - c.start) * sr + spp)));
+    if (s0 >= clipLast || s1 <= s0) continue;
     let lo = 1, hi = -1;
     if (spp >= BUCKET) {
       const b1 = Math.max(Math.floor(s0 / BUCKET) + 1, Math.ceil(s1 / BUCKET));
@@ -734,20 +776,16 @@ function toggleView(t) {
   scheduleDraw();
 }
 
-function drawSpectrogram(t, g, start, w, h) {
-  if (!(t.spec instanceof HTMLCanvasElement)) {
-    g.fillStyle = cssVar("--muted");
-    g.font = "13px system-ui, sans-serif";
-    g.fillText(`Computing spectrogram… ${Math.round((t.specProgress ?? 0) * 100)}%`, 12, h / 2 + 4);
-    return;
-  }
+/** The part of the spectrogram image that clip `c` covers, stretched to screen x0…x1. */
+function drawClipSpectrogram(t, c, g, x0, x1, h) {
+  if (!(t.spec instanceof HTMLCanvasElement)) return;
   const framesPerSec = t.spec.width / t.buffer.duration;
-  const sx = start * framesPerSec;
-  const sw = (w / studio.pps) * framesPerSec;
-  g.imageSmoothingEnabled = sw < w; // smooth when stretched, crisp when squeezed
+  const sx = c.offset * framesPerSec;
   // Clip the source rect at the end of the image; drawImage rejects rects outside it in some browsers.
-  const visible = Math.min(sw, t.spec.width - sx);
-  if (visible > 0) g.drawImage(t.spec, sx, 0, visible, SPEC.rows, 0, 0, w * (visible / sw), h);
+  const sw = Math.min(c.length * framesPerSec, t.spec.width - sx);
+  if (sw <= 0) return;
+  g.imageSmoothingEnabled = sw < x1 - x0; // smooth when stretched, crisp when squeezed
+  g.drawImage(t.spec, sx, 0, sw, SPEC.rows, x0, 0, (sw / framesPerSec) * studio.pps, h);
 }
 
 // Iterative radix-2 FFT, in place on (re, im).
@@ -873,9 +911,14 @@ function drawOverview() {
       const sr = t.buffer.sampleRate;
       const dim = audible(t, anySolo) ? 1 : 0.3;
       for (let x = 0; x < w; x++) {
-        const b0 = Math.floor(((x / w) * d * sr) / BUCKET);
-        const b1 = Math.min(t.rms.length, Math.max(b0 + 1, Math.floor((((x + 1) / w) * d * sr) / BUCKET)));
-        if (b0 >= t.rms.length) break;
+        const time = (x / w) * d;
+        const c = clipAt(t, time);
+        if (!c) continue;
+        const src = c.offset + time - c.start; // buffer time
+        const b0 = Math.floor((src * sr) / BUCKET);
+        const span = Math.min(d / w, clipEnd(c) - time);
+        const b1 = Math.min(t.rms.length, Math.max(b0 + 1, Math.floor(((src + span) * sr) / BUCKET)));
+        if (b0 >= t.rms.length) continue;
         let p = 0;
         for (let b = b0; b < b1; b++) p += t.rms[b];
         const level = 10 * Math.log10((p / (b1 - b0)) * t.volume * t.volume + 1e-12); // dBFS, with the track volume
@@ -921,9 +964,10 @@ function drawOverviewViewport() {
 const STEM_COLOR = (stem) => (STEM_ORDER.includes(stem) ? `--stem-${stem}` : "--track-neutral");
 
 async function separateTrack(t) {
-  if (!(t.file || t.edited) || t.busy) return;
+  const edited = isEdited(t);
+  if (!(t.file || edited) || t.busy) return;
   const form = new FormData();
-  form.append("audio", t.edited ? editedFile(t) : t.file);
+  form.append("audio", edited ? await editedFile(t) : t.file);
   const model = studio.el.model.value;
   if (model) form.append("model", model);
 
@@ -1029,7 +1073,7 @@ function updateVoiceButton() {
 
 /** The track's audio as a File: the cut version, the original upload, or the server file of a stem / result. */
 async function trackFile(t) {
-  if (t.edited) return editedFile(t);
+  if (isEdited(t)) return editedFile(t);
   if (t.file) return t.file;
   const resp = await fetch(t.url);
   if (!resp.ok) throw new Error(`${t.name}: ${resp.status} ${resp.statusText}`);
@@ -1237,20 +1281,33 @@ $("#audio-recent-delete").addEventListener("click", async () => {
   }
 });
 
-// ───────────── selecting & cutting ─────────────
+// ───────────── editing: selection, moving, splitting, cutting, undo ─────────────
 
-const FADE_S = 0.005; // short fade on both sides of a cut, so the joint doesn't click
-const UNDO_DEPTH = 20;
-studio.undo = [];
+const SNAP_PX = 10; // snap distance on screen
+const UNDO_DEPTH = 50;
 
-/** Drag on a waveform selects a region (auto-scrolling at the edges); a click seeks and clears the selection. */
+/** Scrolls the timeline while a drag is near its left or right edge. */
+function autoScroll(clientX) {
+  const lanes = studio.el.lanes;
+  const rect = lanes.getBoundingClientRect();
+  if (clientX > rect.right - 16) lanes.scrollLeft += 20;
+  else if (clientX < rect.left + 16) lanes.scrollLeft -= 20;
+}
+
+/**
+ * Pointer down on a waveform. In move mode a drag on a part moves it; otherwise a drag selects a time range.
+ * A click seeks (and selects the part under it in move mode).
+ */
 function laneDrag(e) {
   if (e.button !== 0) return;
-  setActive(studio.tracks.find((t) => t.canvas === e.currentTarget) ?? studio.active);
+  const t = studio.tracks.find((x) => x.canvas === e.currentTarget);
+  if (t) setActive(t);
   // Touch drags scroll the view; a tap only seeks.
   if (e.pointerType === "touch") return seek(timeAt(e.clientX));
+  const hit = t && studio.moveMode ? clipAt(t, timeAt(e.clientX)) : null;
+  if (hit) return moveClip(e, t, hit);
+
   const canvas = e.currentTarget;
-  const lanes = studio.el.lanes;
   const t0 = Math.min(timeAt(e.clientX), duration());
   const x0 = e.clientX;
   let dragging = false;
@@ -1258,9 +1315,7 @@ function laneDrag(e) {
   const move = (ev) => {
     if (!dragging && Math.abs(ev.clientX - x0) < 4) return;
     dragging = true;
-    const rect = lanes.getBoundingClientRect();
-    if (ev.clientX > rect.right - 16) lanes.scrollLeft += 20;
-    else if (ev.clientX < rect.left + 16) lanes.scrollLeft -= 20;
+    autoScroll(ev.clientX);
     const t1 = Math.min(Math.max(0, timeAt(ev.clientX)), duration());
     studio.loop = { on: studio.loop.on, start: Math.min(t0, t1), end: Math.max(t0, t1) };
     layoutLoop();
@@ -1271,6 +1326,10 @@ function laneDrag(e) {
     canvas.removeEventListener("pointercancel", done);
     if (ev.type === "pointercancel") return;
     if (!dragging) {
+      if (studio.clipSel) {
+        studio.clipSel = null;
+        scheduleDraw();
+      }
       if (!loopActive()) clearSelection();
       seek(t0);
       return;
@@ -1287,76 +1346,230 @@ function laneDrag(e) {
   canvas.addEventListener("pointercancel", done);
 }
 
-/** A copy of `buffer` without [from, to) seconds, with short fades at the joint. */
-function cutBuffer(buffer, from, to) {
-  const sr = buffer.sampleRate;
-  const a = Math.min(buffer.length, Math.round(from * sr));
-  const b = Math.min(buffer.length, Math.round(to * sr));
-  if (b <= a) return buffer;
-  const out = studio.ctx.createBuffer(buffer.numberOfChannels, Math.max(1, buffer.length - (b - a)), sr);
-  const fade = Math.round(FADE_S * sr);
-  for (let c = 0; c < buffer.numberOfChannels; c++) {
-    const src = buffer.getChannelData(c);
-    const dst = out.getChannelData(c);
-    dst.set(src.subarray(0, a));
-    dst.set(src.subarray(b), a);
-    if (a === 0 || b >= buffer.length) continue; // cut at an end: no joint
-    for (let i = 1; i <= fade; i++) {
-      const g = i / fade;
-      if (a - i >= 0) dst[a - i] *= g;
-      if (a + i - 1 < out.length) dst[a + i - 1] *= g;
+/** Cursor feedback in move mode: a hand over parts. */
+function laneHover(e) {
+  const t = studio.tracks.find((x) => x.canvas === e.currentTarget);
+  e.currentTarget.style.cursor = studio.moveMode && t && clipAt(t, timeAt(e.clientX)) ? "grab" : "";
+}
+
+function setMoveMode(on) {
+  studio.moveMode = on;
+  studio.el.moveBtn.setAttribute("aria-pressed", String(on));
+  if (!on) studio.clipSel = null;
+  for (const t of studio.tracks) t.canvas.style.cursor = "";
+  scheduleDraw();
+  setMsg(studio.el.msg, on
+    ? "Move mode: drag parts left and right. They snap to the edges of other parts, the playhead and the selection, "
+      + "and never overlap. Click a part and press Delete to remove it. M or Esc ends move mode."
+    : "Move mode off.");
+}
+
+/** Drags part `c` of track `t` along the time axis. */
+function moveClip(e, t, c) {
+  const canvas = e.currentTarget;
+  const before = snapshot();
+  const grab = timeAt(e.clientX) - c.start;
+  const x0 = e.clientX;
+  let moved = false;
+  studio.clipSel = { track: t, clip: c };
+  canvas.setPointerCapture(e.pointerId);
+  canvas.style.cursor = "grabbing";
+  scheduleDraw();
+  const move = (ev) => {
+    if (!moved && Math.abs(ev.clientX - x0) < 3) return;
+    moved = true;
+    autoScroll(ev.clientX);
+    const snapped = snapClip(t, c, timeAt(ev.clientX) - grab);
+    c.start = fitClip(t, c, snapped.start);
+    sortClips(t);
+    const snappedHere = snapped.at != null && Math.abs(c.start - snapped.start) < 1e-9;
+    showSnap(snappedHere ? snapped.at : null);
+    studio.overviewCache = null;
+    layout();
+    setMsg(studio.el.msg, `${t.name}: part from ${clock(c.start)} to ${clock(clipEnd(c))}`
+      + (snappedHere ? `, snapped to ${snapped.label}` : ""));
+  };
+  const done = (ev) => {
+    canvas.removeEventListener("pointermove", move);
+    canvas.removeEventListener("pointerup", done);
+    canvas.removeEventListener("pointercancel", done);
+    canvas.style.cursor = "grab";
+    showSnap(null);
+    if (!moved) {
+      seek(timeAt(ev.clientX));
+      scheduleDraw();
+      setMsg(studio.el.msg, `${t.name}: part ${clock(c.start)} to ${clock(clipEnd(c))} selected. `
+        + "Drag it to move it, Delete removes it, C splits the highlighted track at the playhead.");
+      return;
+    }
+    checkpoint(before);
+    afterEdit();
+  };
+  canvas.addEventListener("pointermove", move);
+  canvas.addEventListener("pointerup", done);
+  canvas.addEventListener("pointercancel", done);
+}
+
+/**
+ * Snaps a part that would start at `want`: its start or end goes to a nearby part edge (on any track),
+ * the timeline start, the playhead or the selection edges. Returns { start, at, label } (at = null: no snap).
+ */
+function snapClip(t, c, want) {
+  const targets = [{ at: 0, label: "the start" }, { at: position(), label: "the playhead" }];
+  const sel = selection();
+  if (sel) targets.push({ at: sel.start, label: "the selection" }, { at: sel.end, label: "the selection" });
+  for (const x of studio.tracks) {
+    for (const o of x.clips) {
+      if (o === c) continue;
+      const label = x === t ? "the neighbouring part" : `a part of ${x.name}`;
+      targets.push({ at: o.start, label }, { at: clipEnd(o), label });
     }
   }
-  return out;
+  let best = { start: Math.max(0, want), at: null, label: "", d: SNAP_PX / studio.pps };
+  for (const { at, label } of targets) {
+    // Either the part's start or its end lands on the target.
+    for (const start of [at, at - c.length]) {
+      const d = Math.abs(want - start);
+      if (start >= 0 && d < best.d) best = { start, at, label, d };
+    }
+  }
+  return best;
 }
 
-function setTrackBuffer(t, buffer, edited) {
-  t.buffer = buffer;
-  t.edited = edited;
-  [t.peaks, t.rms] = computePeaks(buffer);
-  t.spec = null;
-  if (t.view === "spec") computeSpectrogram(t);
-  updateHead(t);
+/** The start closest to `want` at which part `c` fits on its track without overlapping another part. */
+function fitClip(t, c, want) {
+  const gaps = [];
+  let edge = 0;
+  for (const o of t.clips) {
+    if (o === c) continue;
+    gaps.push([edge, o.start]);
+    edge = Math.max(edge, clipEnd(o));
+  }
+  gaps.push([edge, Infinity]);
+  let best = null;
+  for (const [a, b] of gaps) {
+    if (b - a < c.length - 1e-9) continue;
+    const s = Math.min(Math.max(want, a), b - c.length);
+    if (best === null || Math.abs(s - want) < Math.abs(best - want)) best = s;
+  }
+  return best;
 }
 
-/** Removes the selection from every track (so stems stay in sync) and moves the playhead to the joint. */
+function showSnap(at) {
+  const line = studio.el.snapLine;
+  line.hidden = at == null;
+  if (at != null) line.style.transform = `translateX(${at * studio.pps}px)`;
+}
+
+/** C: splits the highlighted track's part under the playhead in two. */
+function splitAtPlayhead() {
+  const t = studio.active;
+  if (!t?.buffer) return setMsg(studio.el.msg, "Click a track first, then press C to split it at the playhead.", { error: true });
+  const pos = position();
+  const c = clipAt(t, pos);
+  if (!c || pos - c.start < 0.005 || clipEnd(c) - pos < 0.005) {
+    return setMsg(studio.el.msg, `${t.name} has no part under the playhead to split.`, { error: true });
+  }
+  checkpoint();
+  const left = pos - c.start;
+  t.clips.push(newClip(pos, c.offset + left, c.length - left));
+  c.length = left;
+  sortClips(t);
+  afterEdit(pos);
+  setMsg(studio.el.msg, `${t.name}: split at ${clock(pos)}. Press M and drag the parts to move them; Ctrl+Z undoes.`);
+}
+
+/** Delete: removes the part selected in move mode (leaves a gap). Returns false if none is selected. */
+function deleteSelectedClip() {
+  const sel = studio.clipSel;
+  if (!sel || !studio.tracks.includes(sel.track) || !sel.track.clips.includes(sel.clip)) return false;
+  checkpoint();
+  sel.track.clips = sel.track.clips.filter((c) => c !== sel.clip);
+  studio.clipSel = null;
+  afterEdit();
+  setMsg(studio.el.msg, `Removed a part of ${sel.track.name} (${clock(sel.clip.length)}). Ctrl+Z brings it back.`);
+  return true;
+}
+
+/** X: removes the selected time range from every track and closes the gap (stems stay in sync). */
 function cutSelection() {
   const sel = selection();
   if (!sel) return setMsg(studio.el.msg, "Drag on the waveforms to select a part first, then press X to cut it out.", { error: true });
   if (studio.tracks.some((t) => !t.buffer && !t.error)) return setMsg(studio.el.msg, "Wait until all tracks are loaded.", { error: true });
-  const { start, end } = sel;
-  if (start <= 0.001 && end >= duration() - 0.001) return setMsg(studio.el.msg, "That's everything. Select a part to cut out.", { error: true });
-
-  const wasPlaying = studio.playing;
-  if (wasPlaying) pause();
-  studio.undo.push({ tracks: studio.tracks.filter((t) => t.buffer).map((t) => [t, t.buffer, t.edited]), loop: { ...studio.loop }, offset: studio.offset });
-  if (studio.undo.length > UNDO_DEPTH) studio.undo.shift();
+  const { start: a, end: b } = sel;
+  if (a <= 0.001 && b >= duration() - 0.001) return setMsg(studio.el.msg, "That's everything. Select a part to cut out.", { error: true });
+  const len = b - a;
+  checkpoint();
   for (const t of studio.tracks) {
-    if (t.buffer && start < t.buffer.duration) setTrackBuffer(t, cutBuffer(t.buffer, start, end), true);
+    const out = [];
+    for (const c of t.clips) {
+      const s = c.start, e = clipEnd(c);
+      if (e <= a) out.push(c);
+      else if (s >= b) out.push({ ...c, start: s - len });
+      else {
+        if (s < a) out.push({ ...c, length: a - s });
+        if (e > b) out.push(newClip(a, c.offset + (b - s), e - b));
+      }
+    }
+    t.clips = out.filter((c) => c.length > 1e-4);
   }
+  studio.clipSel = null;
   clearSelection();
-  afterEdit(start, wasPlaying);
-  setMsg(studio.el.msg, `Cut ${clock(end - start)} (${clock(start)} to ${clock(end)}) from all tracks. Ctrl+Z undoes it.`);
+  afterEdit(a);
+  setMsg(studio.el.msg, `Cut ${clock(len)} (${clock(a)} to ${clock(b)}) from all tracks. Ctrl+Z undoes it.`);
 }
 
-function undoCut() {
-  const step = studio.undo.pop();
-  if (!step) return setMsg(studio.el.msg, "Nothing to undo.");
+// Undo / redo keep snapshots of every track's parts: a few small objects, the audio itself is never copied.
+function snapshot() {
+  return {
+    clips: new Map(studio.tracks.map((t) => [t, t.clips.map((c) => ({ ...c }))])),
+    loop: { ...studio.loop },
+    offset: position(),
+  };
+}
+
+/** Call before an edit, so it can be undone. */
+function checkpoint(snap = snapshot()) {
+  studio.undo.push(snap);
+  if (studio.undo.length > UNDO_DEPTH) studio.undo.shift();
+  studio.redo = [];
+}
+
+function restore(snap) {
+  for (const [t, clips] of snap.clips) {
+    if (studio.tracks.includes(t)) t.clips = clips.map((c) => ({ ...c }));
+  }
+  studio.clipSel = null;
+  studio.loop = { ...snap.loop };
+  setLoop(snap.loop.start, snap.loop.end, snap.loop.on);
+  afterEdit(snap.offset);
+}
+
+function undo() {
+  const snap = studio.undo.pop();
+  if (!snap) return setMsg(studio.el.msg, "Nothing to undo.");
+  studio.redo.push(snapshot());
+  restore(snap);
+  setMsg(studio.el.msg, `Undone. ${studio.undo.length ? `${studio.undo.length} more step${studio.undo.length === 1 ? "" : "s"} can be undone; ` : ""}Ctrl+Shift+Z redoes.`);
+}
+
+function redo() {
+  const snap = studio.redo.pop();
+  if (!snap) return setMsg(studio.el.msg, "Nothing to redo.");
+  studio.undo.push(snapshot());
+  restore(snap);
+  setMsg(studio.el.msg, "Redone.");
+}
+
+/** After parts changed: refresh the heads, timeline width and drawing, and keep playing from `pos`. */
+function afterEdit(pos = position()) {
   const wasPlaying = studio.playing;
   if (wasPlaying) pause();
-  for (const [t, buffer, edited] of step.tracks) {
-    if (studio.tracks.includes(t)) setTrackBuffer(t, buffer, edited);
-  }
-  setLoop(step.loop.start, step.loop.end, step.loop.on);
-  afterEdit(step.offset, wasPlaying);
-  setMsg(studio.el.msg, `Undone.${studio.undo.length ? ` ${studio.undo.length} more cut${studio.undo.length === 1 ? "" : "s"} can be undone.` : ""}`);
-}
-
-function afterEdit(pos, resume) {
-  studio.offset = Math.min(pos, duration());
+  studio.offset = Math.min(Math.max(0, pos), duration());
+  studio.tracks.forEach(updateHead);
   studio.overviewCache = null;
   setZoom(studio.pps); // clamps the zoom to the new length
-  if (resume) play(studio.offset);
+  if (wasPlaying) play(studio.offset);
 }
 
 // ───────────── export ─────────────
@@ -1396,8 +1609,18 @@ function downloadBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-/** A cut track as a WAV file, for the server (separation, voice conversion). */
-const editedFile = (t) => new File([encodeWav(t.buffer)], `${t.name.replace(/\.[^.]+$/, "")} (edited).wav`, { type: "audio/wav" });
+/** The track as it plays now (parts, gaps), without volume and pan, from 0 to its last part. */
+async function renderTrack(t) {
+  const sr = t.buffer.sampleRate;
+  const end = trackEnd(t);
+  const offline = new OfflineAudioContext(t.buffer.numberOfChannels, Math.max(1, Math.ceil(end * sr)), sr);
+  scheduleTrack(offline, t, offline.destination, 0, 0, end);
+  return offline.startRendering();
+}
+
+/** An edited track as a WAV file: for downloads and the server (separation, voice conversion). */
+const editedFile = async (t) => new File([encodeWav(await renderTrack(t))],
+  `${t.name.replace(/\.[^.]+$/, "")} (edited).wav`, { type: "audio/wav" });
 
 /** Renders what you hear (the selection only, if there is one); null if nothing is audible. */
 async function renderMix() {
@@ -1413,15 +1636,12 @@ async function renderMix() {
   const offline = new OfflineAudioContext(2, Math.ceil((to - from) * rate), rate);
   const master = Number($("#tr-master").value);
   for (const t of tracks) {
-    if (from >= t.buffer.duration) continue;
-    const src = offline.createBufferSource();
-    src.buffer = t.buffer;
     const gain = offline.createGain();
     gain.gain.value = t.volume * master;
     const pan = offline.createStereoPanner();
     pan.pan.value = t.pan;
-    src.connect(gain).connect(pan).connect(offline.destination);
-    src.start(0, from);
+    gain.connect(pan).connect(offline.destination);
+    scheduleTrack(offline, t, gain, 0, from, to);
   }
   const rendered = await offline.startRendering();
   const what = `${tracks.length} track${tracks.length === 1 ? "" : "s"}, `
@@ -1521,6 +1741,10 @@ for (const target of [drop, $("#studio")]) {
 studio.el.play.addEventListener("click", () => (studio.playing ? pause() : play()));
 studio.el.stop.addEventListener("click", stop);
 studio.el.loopBtn.addEventListener("click", () => setLoop(studio.loop.start, studio.loop.end, !studio.loop.on));
+studio.el.moveBtn.addEventListener("click", () => setMoveMode(!studio.moveMode));
+$("#tr-split").addEventListener("click", splitAtPlayhead);
+$("#tr-undo").addEventListener("click", undo);
+$("#tr-redo").addEventListener("click", redo);
 studio.el.exportBtn.addEventListener("click", () => exportMix().catch((err) => setMsg(studio.el.msg, err.message, { error: true })));
 studio.el.voiceMsgBtn.addEventListener("click", async () => {
   studio.el.voiceMsgBtn.disabled = true;
@@ -1588,15 +1812,31 @@ document.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey) {
     if (key === "z" && !e.shiftKey && studio.undo.length) {
       e.preventDefault();
-      undoCut();
+      undo();
+    } else if (((key === "z" && e.shiftKey) || key === "y") && studio.redo.length) {
+      e.preventDefault();
+      redo();
     }
     return;
   }
-  if (key === "x" || e.key === "Delete") {
+  if (key === "x") {
     e.preventDefault();
     cutSelection();
+  } else if (e.key === "Delete" || e.key === "Backspace") {
+    e.preventDefault();
+    if (!deleteSelectedClip()) cutSelection();
+  } else if (key === "m") {
+    e.preventDefault();
+    setMoveMode(!studio.moveMode);
+  } else if (key === "c") {
+    e.preventDefault();
+    splitAtPlayhead();
   } else if (e.key === "Escape") {
-    if (selection()) clearSelection();
+    if (studio.clipSel) {
+      studio.clipSel = null;
+      scheduleDraw();
+    } else if (selection()) clearSelection();
+    else if (studio.moveMode) setMoveMode(false);
   } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
     if (el.tagName === "INPUT" && el.dataset.act !== "volume") return; // other sliders move themselves
     e.preventDefault();
