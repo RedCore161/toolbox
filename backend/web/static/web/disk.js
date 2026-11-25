@@ -32,6 +32,10 @@ const disk = {
   finished: [], // jobs that finished while watched, shown until dismissed
   destinations: [],
   pollTimer: null,
+  retryDelay: 1000, // doubled before each retry after a failed load or poll: 2 s, 4 s, … 30 s
+  failing: false, // the retry message is showing
+  refreshFailing: false,
+  seenScan: null, // {state, finished_at} of the last rendered summary, to notice finished scans
 };
 
 const msg = $("#disk-msg");
@@ -112,7 +116,9 @@ function codeBlock(lines) {
 
 const diskApi = (path, opts) => api(`/api/disk/${path}`, opts);
 
-// A load failed: show the login card (Django 401/403), the offline card (503) or the error.
+const isAuthFailure = (err) => err.status === 401 || err.status === 403; // Django login, or the agent token
+
+// Login, token mismatch or agent down: show the login card, the error or the offline card instead of the tab.
 function showFailure(err) {
   const tokenMismatch = err.status === 401 && /agent token/.test(err.message);
   const needsLogin = !tokenMismatch && (err.status === 401 || err.status === 403);
@@ -121,27 +127,56 @@ function showFailure(err) {
   $("#disk-offline").hidden = err.status !== 503;
   $("#disk-offline-detail").textContent = err.status === 503 ? err.message : "";
   $("#disk-main").hidden = true;
+  disk.failing = false;
   if (needsLogin || err.status === 503) setMsg(msg, "");
   else setMsg(msg, tokenMismatch ? TOKEN_MISMATCH : err.message, { error: true });
 }
 
-async function loadDisk() {
-  setMsg(msg, "Loading…", { busy: true });
+// Anything else (agent busy past the proxy timeout, a backend error): keep what is shown and try again later.
+function retryLater(err, fn) {
+  disk.retryDelay = Math.min(30_000, disk.retryDelay * 2);
+  disk.failing = true;
+  setMsg(msg, err.status === 503 ? "Disk agent not answering, retrying…" : `${err.message} Retrying…`, { error: true });
+  clearTimeout(disk.pollTimer);
+  disk.pollTimer = setTimeout(fn, disk.retryDelay);
+}
+
+function recovered() {
+  disk.retryDelay = 1000;
+  if (disk.failing) setMsg(msg, "");
+  disk.failing = false;
+}
+
+const offline = (detail) => Object.assign(new Error(detail ?? "unreachable"), { status: 503, offline: true });
+
+// A request failed with 503: is the agent really down (status/ asks its /health), or just slow?
+async function agentDown() {
   try {
     disk.status = await diskApi("status/");
-    if (!disk.status.agent?.ok) {
-      throw Object.assign(new Error(disk.status.agent?.detail ?? "unreachable"), { status: 503 });
-    }
+    return !disk.status.agent?.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function loadDisk() {
+  if ($("#tab-disk").hidden) return; // a retry after the tab was left
+  if (!disk.failing) setMsg(msg, "Loading…", { busy: true });
+  try {
+    disk.status = await diskApi("status/");
+    if (!disk.status.agent?.ok) throw offline(disk.status.agent?.detail);
     const [summary, jobs] = await Promise.all([diskApi("summary/"), diskApi("jobs/")]);
     $("#disk-login").hidden = $("#disk-offline").hidden = true;
     $("#disk-main").hidden = false;
+    recovered();
     setMsg(msg, "");
-    renderSummary(summary);
+    renderSummary(summary, { initial: true });
     const busy = handleJobs(jobs);
     await refreshLists();
     if (busy || summary.scan.state !== "idle") schedulePoll();
   } catch (err) {
-    showFailure(err);
+    if (isAuthFailure(err) || err.offline) showFailure(err);
+    else retryLater(err, loadDisk);
   }
 }
 
@@ -155,16 +190,28 @@ async function refreshAll() {
   try {
     renderSummary(await diskApi("summary/"));
     await refreshLists();
+    if (disk.refreshFailing) setMsg(msg, "");
+    disk.refreshFailing = false;
   } catch (err) {
-    showFailure(err);
+    if (isAuthFailure(err)) return showFailure(err);
+    disk.refreshFailing = true;
+    setMsg(msg, `${err.message} Retrying…`, { error: true });
+    setTimeout(refreshAll, 5000); // own timer: the poll may still be running for other jobs
   }
 }
 
 // ───────────── render: summary ─────────────
 
-function renderSummary(s) {
+function renderSummary(s, { initial = false } = {}) {
   disk.summary = s;
   const { drive, scan } = s;
+  // A scan finished since the last summary: noticed by its new finished_at, so even a scan that started and
+  // ended between two polls counts. loadDisk refreshes the lists itself (initial).
+  const seen = disk.seenScan;
+  disk.seenScan = { state: scan.state, finished_at: scan.finished_at };
+  if (seen && scan.state === "idle" && (seen.state !== "idle" || seen.finished_at !== scan.finished_at)) {
+    scanFinished({ newResults: seen.finished_at !== scan.finished_at, refresh: !initial });
+  }
   const letter = driveOf(drive.root);
   const thresholdMb = Math.round(s.threshold_bytes / MB);
 
@@ -226,6 +273,29 @@ async function startScan() {
     setMsg(msg, err.message, { error: true });
   }
   poll();
+}
+
+// Refresh the lists and re-check the selection against the new scan: items that are gone or now "keep" leave it.
+async function scanFinished({ newResults, refresh }) {
+  if (refresh) refreshLists().catch((err) => setMsg(msg, err.message, { error: true }));
+  if (!newResults || !disk.selection.size) return;
+  const paths = [...disk.selection.keys()];
+  try {
+    const found = await resolvePaths(paths);
+    let removed = 0;
+    for (const p of paths) {
+      const entry = found.get(p);
+      if (entry && entry.row.safety !== "keep") disk.selection.set(p, entry); // fresh size and row
+      else if (disk.selection.delete(p)) removed++;
+    }
+    if (removed) {
+      setMsg(msg, `${plural(removed, "selected item")} ${removed === 1 ? "was" : "were"} removed: no longer found or now protected.`);
+    }
+  } catch {
+    disk.selection.clear();
+    setMsg(msg, "Selection cleared: the scan results changed.");
+  }
+  selectionChanged();
 }
 
 // ───────────── render: space by type ─────────────
@@ -609,8 +679,8 @@ async function estimateZip(items) {
   }));
   $("#disk-dialog-notes").textContent = "Each zip is checked before the original is deleted permanently.";
   if (!est.fits) {
-    setMsg($("#disk-dialog-msg"), `Not enough free space on ${driveOf(est.items[0]?.path ?? "C:")}: the zips need about `
-      + `${size(est.total_estimated)} plus a safety margin, and ${size(est.free_bytes)} is free.`, { error: true });
+    setMsg($("#disk-dialog-msg"), `Not enough free space on ${driveOf(est.items[0]?.path ?? "C:")} for the zips: they need `
+      + `about ${size(est.total_estimated)} plus a safety margin, and ${size(est.free_bytes)} is free.`, { error: true });
   }
   start.disabled = !est.fits || !canAct();
 }
@@ -693,7 +763,7 @@ async function submitAction(e) {
 
 function openEmpty() {
   const bin = disk.summary?.recycle_bin;
-  if (!bin) return;
+  if (!bin || !canAct()) return;
   $("#disk-empty-text").textContent = `Permanently deletes ${size(bin.bytes)} (${plural(bin.count, "item")}) in the Recycle Bin `
     + `on ${driveOf(disk.summary.drive.root)}. This can't be undone.`;
   setMsg($("#disk-empty-msg"), "");
@@ -790,7 +860,8 @@ function stopPolling() {
   disk.pollTimer = null;
 }
 
-// Every 2 s while a scan or job runs; stops by itself when both are idle.
+// Every 2 s while a scan or job runs; stops by itself when both are idle. A failed poll keeps the view and
+// retries with backoff; only a login/token failure or an agent that is really down replace the tab.
 async function poll() {
   stopPolling();
   let jobs;
@@ -798,14 +869,14 @@ async function poll() {
   try {
     [jobs, summary] = await Promise.all([diskApi("jobs/"), diskApi("summary/")]);
   } catch (err) {
-    return showFailure(err);
+    if (isAuthFailure(err)) return showFailure(err);
+    if (err.status === 503 && await agentDown()) return showFailure(offline(disk.status?.agent?.detail));
+    return retryLater(err, poll);
   }
-  const wasScanning = disk.summary && disk.summary.scan.state !== "idle";
-  renderSummary(summary);
+  recovered();
+  renderSummary(summary); // also notices a finished scan
   const jobsBusy = handleJobs(jobs);
-  const scanning = summary.scan.state !== "idle";
-  if (wasScanning && !scanning) refreshLists().catch((err) => setMsg(msg, err.message, { error: true }));
-  if (jobsBusy || scanning) schedulePoll();
+  if (jobsBusy || summary.scan.state !== "idle") schedulePoll();
 }
 
 // ───────────── history ─────────────
@@ -823,7 +894,7 @@ async function loadHistory() {
     el("td", {}, ACTION_LABELS[h.action] ?? h.action),
     el("td", { class: "path" }, h.path),
     el("td", { class: "path" }, h.target ?? ""),
-    el("td", { class: "num" }, `${size(h.before_bytes)} → ${h.after_bytes !== null ? size(h.after_bytes) : "–"}`),
+    el("td", { class: "num" }, `${size(h.before_bytes)} → ${h.after_bytes !== null && h.after_bytes !== undefined ? size(h.after_bytes) : "–"}`),
     h.ok ? el("td", {}, "✓ done") : el("td", { class: "err" }, h.error ?? "failed")))
     : [el("tr", { class: "empty" }, el("td", { colSpan: 6 }, "Nothing done yet."))]));
 }
