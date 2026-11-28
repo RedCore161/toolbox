@@ -815,6 +815,11 @@ async function fetchJobs() {
 
 // Applies one jobs/ answer to disk.jobs; false (and nothing changed) when it updates a job this page doesn't have.
 function applyJobChanges(answer) {
+  if (Array.isArray(answer)) { // an agent from before cursors: always the whole list, never a cursor
+    disk.jobs = answer;
+    disk.jobsCursor = null;
+    return true;
+  }
   if (answer.full) {
     disk.jobs = answer.jobs;
     disk.jobsCursor = answer.cursor;
