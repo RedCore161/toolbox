@@ -50,6 +50,7 @@ NOT_FOUND = "not found, rescan first"
 CHANGED = "changed since the last scan, rescan first"
 IN_USE = "in use by another program; close it (e.g. Outlook) and try again"
 SCAN_RUNNING = "a scan is running, wait for it to finish"
+IN_A_JOB = "already part of a job that hasn't finished; wait for it or cancel it"
 NUKE_ON_DELETE = "the Recycle Bin is set to delete files immediately"
 NOT_IN_BIN = "Windows did not put this in the Recycle Bin — it may have been deleted permanently"
 BIN_MARGIN_SHARE = 0.01
@@ -436,6 +437,7 @@ class JobRunner:
         if action not in ACTIONS or action not in PREFLIGHT:
             raise ValueError(f"unknown action: {action}")
         with self._lock:
+            self._refuse_unfinished(paths)  # fail fast, before the slow checks
             self._holds += 1  # mark busy before the scan check, so no scan can start in between
             self._report()
         try:
@@ -444,6 +446,7 @@ class JobRunner:
             job = Job(uuid.uuid4().hex, action, top, destination, "queued", 0, sum(sizes.values()), "", [],
                       self.ctx.now(), None)  # type: ignore[arg-type]
             with self._lock:
+                self._refuse_unfinished(top)  # again: another submit may have queued them meanwhile
                 self._jobs[job.id] = job
                 self._cancels[job.id] = Event()
                 self._sizes[job.id] = sizes
@@ -529,6 +532,14 @@ class JobRunner:
 
     def _report(self) -> None:
         self._on_busy(self._busy())
+
+    def _refuse_unfinished(self, paths: list[str]) -> None:
+        """PreflightError for each path that is, holds or lies inside an item of a queued or running job."""
+        busy = [p for j in [*self._queue, self._running] if j is not None for p in j.paths]
+        problems = [Problem(p, IN_A_JOB) for p in dict.fromkeys(paths)
+                    if any(is_within(p, b) or is_within(b, p) for b in busy)]
+        if problems:
+            raise PreflightError(problems)
 
     def _trim(self) -> None:
         finished = [j.id for j in self._jobs.values() if j.state not in ("queued", "running")]

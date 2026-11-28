@@ -20,6 +20,8 @@ import hashlib
 import ntpath
 import os
 import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Event
 from typing import Callable
@@ -38,6 +40,11 @@ UNAVAILABLE = "destination not available: "
 PARTIAL = ".partial"
 _CHUNK = 1024 ** 2
 _GB = 1024 ** 3
+# Files under SMALL_FILE are copied COPY_WORKERS at a time: for them the time goes into waiting for the
+# destination (create, flush, read back, rename: each a round trip on a network share), not into the data.
+# Bigger files go one at a time; the line is the bottleneck for them, and parallel writes only fragment.
+SMALL_FILE = 1024 ** 2
+COPY_WORKERS = 8
 _ERROR_NOT_SAME_DEVICE = 17
 
 
@@ -268,22 +275,68 @@ def _rename(path: str, target: str) -> bool:
     return True
 
 
+class _Either:
+    """Set when the job is cancelled or another copy failed: the copies still running stop early."""
+
+    def __init__(self, cancel: Event):
+        self.cancel, self.failed = cancel, Event()
+
+    def is_set(self) -> bool:
+        return self.cancel.is_set() or self.failed.is_set()
+
+
+class _Progress:
+    """The item's byte total over copies running side by side; each reports its own file's bytes."""
+
+    def __init__(self, report: Callable[[int], None]):
+        self.report, self.total, self.lock = report, 0, threading.Lock()
+
+    def file(self) -> Callable[[int], None]:
+        last = 0
+
+        def update(n: int) -> None:
+            nonlocal last
+            with self.lock:
+                self.total += n - last
+                last = n
+                self.report(self.total)
+        return update
+
+
+def _copy_file(e, parent: str, progress: Callable[[int], None], stop, made: _Made, lock: threading.Lock) -> None:
+    if stop.is_set():
+        raise Cancelled()
+    dst = _target_of(parent, e.arcname)
+    copy_verified(e.path, dst, progress, stop)
+    with lock:
+        made.files.append(dst)
+    if not unchanged(e):
+        raise VerifyError(f"changed while it was being copied: {e.arcname}")
+
+
 def _copy_tree(tree: Manifest, target: str, progress: Callable[[int], None], cancel: Event, made: _Made) -> None:
     parent = ntpath.dirname(norm(target))
     for d in tree.dirs:
         dst = _target_of(parent, d.arcname)
         os.mkdir(extended(dst))  # fails if it exists
         made.dirs.append(dst)
-    done = 0
+    total, lock = _Progress(progress), threading.Lock()
+    small = [e for e in tree.files if e.st.st_size < SMALL_FILE]
     for e in tree.files:
-        if cancel.is_set():
-            raise Cancelled()
-        dst = _target_of(parent, e.arcname)
-        copy_verified(e.path, dst, lambda n, base=done: progress(base + n), cancel)
-        made.files.append(dst)
-        done += e.st.st_size
-        if not unchanged(e):
-            raise VerifyError(f"changed while it was being copied: {e.arcname}")
+        if e.st.st_size >= SMALL_FILE:
+            _copy_file(e, parent, total.file(), cancel, made, lock)
+    if small:
+        stop = _Either(cancel)
+        errors: list[BaseException] = []
+        with ThreadPoolExecutor(COPY_WORKERS, thread_name_prefix="disk-copy") as pool:
+            for future in [pool.submit(_copy_file, e, parent, total.file(), stop, made, lock) for e in small]:
+                try:
+                    future.result()
+                except BaseException as exc:  # noqa: BLE001 - collected; the first real failure is raised below
+                    stop.failed.set()
+                    errors.append(exc)
+        if errors:  # a real failure explains more than the copies it stopped
+            raise next((x for x in errors if not isinstance(x, Cancelled)), errors[0])
     for d in reversed(tree.dirs):  # folder timestamps last: filling a folder changes them
         try:
             shutil.copystat(d.path, extended(_target_of(parent, d.arcname)))
