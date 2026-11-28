@@ -4,9 +4,10 @@ Importing this module registers the "move" action and its preflight in jobs.ACTI
 (api.py imports it). The target mirrors the original path under the destination (paths.mirror_path).
 
 On one local drive the whole item is renamed: atomic, and never onto an existing name. Otherwise each
-file is copied to `<file>.partial` while hashing what was read (sha256), the partial is read back from
-disk and compared, gets the original's timestamps and attributes, and is renamed to its final name
-(never replacing anything). Then the source is walked again and must still match the manifest of what
+file is copied to `<file>.partial`, flushed to the destination's disk, gets the original's timestamps and
+attributes, and is renamed to its final name (never replacing anything). Copies are not read back: a
+network destination is only used over an encrypted SMB connection (destinations.encryption_problem), which
+checks every packet; reading back doubled the traffic. Then the source is walked again and must still match the manifest of what
 was copied; only then is that manifest deleted (manifest.delete_by_manifest: unchanged files, then empty
 folders -- anything new or edited survives). On a failure or cancel before that, everything this job
 created at the destination is removed again and the original stays. Items that contain junctions,
@@ -16,7 +17,6 @@ would copy or delete data outside the item.
 from __future__ import annotations
 
 import errno
-import hashlib
 import ntpath
 import os
 import shutil
@@ -184,25 +184,18 @@ def _preflight_move_job(ctx: Context, paths: list[str], destination: str | None)
 
 
 # ---- copying ----------------------------------------------------------------
-def _sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(_CHUNK):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def copy_verified(src: str, dst: str, progress: Callable[[int], None], cancel: Event) -> None:
-    """Copy the file `src` to `dst` through `<dst>.partial`: sha256 of what was read, the partial read back
-    from disk and compared, timestamps and attributes copied, then renamed to `dst`.
+    """Copy the file `src` to `dst` through `<dst>.partial`, flushed to the destination's disk, with the
+    original's timestamps and attributes, then renamed to `dst`. The copy is not read back: on a network
+    share the connection is encrypted (destinations refuses it otherwise), which checks every packet.
 
     Never overwrites: FileExistsError if `dst` or `<dst>.partial` exists. `progress(bytes_copied)`;
-    raises Cancelled when `cancel` is set, VerifyError when the copy or the source doesn't check out.
+    raises Cancelled when `cancel` is set, VerifyError when the source changed while it was copied.
     On any failure the partial is removed again."""
     name = ntpath.basename(norm(_plain(dst)))
     source, partial, final = extended(src), extended(dst) + PARTIAL, extended(dst)
     before = os.stat(source)
-    digest, done = hashlib.sha256(), 0
+    done = 0
     out = open(partial, "xb")  # "x": never an existing file, so the cleanup only removes our own
     try:
         with out:
@@ -211,7 +204,6 @@ def copy_verified(src: str, dst: str, progress: Callable[[int], None], cancel: E
                     if cancel.is_set():
                         raise Cancelled()
                     out.write(chunk)
-                    digest.update(chunk)
                     done += len(chunk)
                     progress(done)
             out.flush()
@@ -219,8 +211,6 @@ def copy_verified(src: str, dst: str, progress: Callable[[int], None], cancel: E
         after = os.stat(source)
         if done != after.st_size or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise VerifyError(f"changed while it was being copied: {name}")
-        if _sha256(partial) != digest.hexdigest():
-            raise VerifyError(f"the copy doesn't match the original: {name}")
         shutil.copystat(source, partial)
         os.rename(partial, final)  # fails rather than replacing an existing file
     except BaseException:

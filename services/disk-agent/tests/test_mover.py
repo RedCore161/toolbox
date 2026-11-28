@@ -136,29 +136,31 @@ def test_same_drive_rule():
     assert not same_drive(r"\\nas\archive\a", r"\\nas\archive\x\UNC\nas\archive\a")
 
 
-def test_verify_failure_cleans_target(mtree, tmp_path, copying, monkeypatch):
+def fail_copystat_of(monkeypatch, name):
+    """shutil.copystat fails for the copy of `name` (as a full destination disk would)."""
+    real = shutil.copystat
+
+    def copystat(src, dst, **kwargs):
+        if str(dst).endswith(name + ".partial"):
+            raise OSError(28, "There is not enough space on the disk")
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "copystat", copystat)
+
+
+def test_copy_failure_cleans_target(mtree, tmp_path, copying, monkeypatch):
     folder = make_project(mtree)
     original = read_all(folder)
     mtree.scan()
     dest = tmp_path / "dest"
     dest.mkdir()
     (dest / "mine.txt").write_text("the user's own file")
-    real_hash = mover._sha256
-
-    def corrupt_then_hash(path):
-        if path.endswith("b.bin.partial"):  # the copy of sub\b.bin is damaged on disk
-            with open(path, "r+b") as f:
-                byte = f.read(1)
-                f.seek(0)
-                f.write(bytes([byte[0] ^ 0xFF]))
-        return real_hash(path)
-
-    monkeypatch.setattr(mover, "_sha256", corrupt_then_hash)
+    fail_copystat_of(monkeypatch, "b.bin")
     svc = mtree.services
     job = wait_finished(svc, svc.jobs.submit("move", [folder], str(dest)).id)
     [r] = job.results
     assert job.state == "failed" and not r.ok and r.target is None
-    assert r.error == "the copy doesn't match the original: b.bin; nothing was deleted"
+    assert r.error == "There is not enough space on the disk; nothing was deleted"
     assert read_all(folder) == original
     assert listing(dest) == ["mine.txt"]  # all the job created is gone, nothing else
     store = svc.store()
@@ -168,6 +170,29 @@ def test_verify_failure_cleans_target(mtree, tmp_path, copying, monkeypatch):
         store.close()
     [entry] = svc.history.list()
     assert (entry.action, entry.ok, entry.target) == ("move", False, None)
+
+
+def test_copies_are_not_read_back(mtree, tmp_path, copying, monkeypatch):
+    """The network connection is encrypted (destinations refuses it otherwise), which checks every packet;
+    reading each copy back would send it over the line twice."""
+    folder = make_project(mtree)
+    original = read_all(folder)
+    mtree.scan()
+    dest = str(tmp_path / "dest")
+    target = mirror_path(folder, dest)
+    reads = []
+    real_open = open
+
+    def spy(file, mode="r", *args, **kwargs):
+        if "r" in mode and "+" not in mode and str(file).startswith(extended(dest)):
+            reads.append(file)
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(mover, "open", spy, raising=False)
+    r = mover.move_item(mtree.ctx, job_for(folder, dest), folder, lambda n: None, threading.Event())
+    assert r.ok, r.error
+    assert read_all(target) == original
+    assert reads == []
 
 
 def test_cancel_cleans_target(mtree, tmp_path, copying):

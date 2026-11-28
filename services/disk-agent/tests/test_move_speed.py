@@ -11,7 +11,7 @@ from diskagent.mover import CANCELLED
 from diskagent.paths import mirror_path
 from tests.test_archive import read_all
 from tests.test_jobs_recycle import BlockingSend, wait_finished
-from tests.test_mover import copying, fresh_cache, job_for, mtree  # noqa: F401 - fixtures
+from tests.test_mover import copying, fail_copystat_of, fresh_cache, job_for, mtree  # noqa: F401 - fixtures
 
 MB = 1024 ** 2
 
@@ -77,20 +77,10 @@ def test_one_bad_small_file_fails_the_item_and_cleans_up(mtree, tmp_path, copyin
     folder = many_small(mtree)
     original = read_all(folder)
     mtree.scan()
-    real_hash = mover._sha256
-
-    def corrupt_one(path):
-        if path.endswith("f7.txt.partial"):
-            with open(path, "r+b") as f:
-                byte = f.read(1)
-                f.seek(0)
-                f.write(bytes([byte[0] ^ 0xFF]))
-        return real_hash(path)
-
-    monkeypatch.setattr(mover, "_sha256", corrupt_one)
+    fail_copystat_of(monkeypatch, "f7.txt")
     dest = tmp_path / "dest"
     r = mover.move_item(mtree.ctx, job_for(folder, str(dest)), folder, lambda n: None, threading.Event())
-    assert (r.ok, r.error) == (False, "the copy doesn't match the original: f7.txt; nothing was deleted")
+    assert (r.ok, r.error) == (False, "There is not enough space on the disk; nothing was deleted")
     assert read_all(folder) == original
     assert not dest.exists()
 

@@ -82,6 +82,14 @@ def make_services(tmp_path, **config_overrides) -> Services:
     return Services(config=config, bin=FakeRecycleBin(), history=History(config.data_dir / "history.db"))
 
 
+@pytest.fixture(autouse=True)
+def no_network_probe(monkeypatch):
+    """Destinations count as local drives, so no test asks a (made-up) network host whether its connection is
+    encrypted. Tests of that check patch destinations._probe themselves."""
+    from diskagent import destinations
+    monkeypatch.setattr(destinations, "_probe", lambda path: None)
+
+
 @pytest.fixture
 def no_bin_margin(monkeypatch):
     """The Recycle Bin safety margin (>= 256 MiB) dwarfs byte-sized test files; tests of other bin rules

@@ -2,7 +2,9 @@
 import ctypes
 import ntpath
 import re
+import struct
 from ctypes import wintypes
+from dataclasses import dataclass
 
 from diskagent import paths
 
@@ -79,6 +81,51 @@ def add_connection(remote: str, user: str, password: str) -> int:
     resource.dwType = _RESOURCETYPE_DISK
     resource.lpRemoteName = remote
     return int(_mpr.WNetAddConnection2W(ctypes.byref(resource), password, user, 0))
+
+
+@dataclass(frozen=True)
+class RemoteProtocol:
+    """What Windows says about the network session behind a path on a share."""
+    dialect: str  # e.g. "3.1.1"
+    encrypted: bool
+    signed: bool
+
+
+_FILE_READ_ATTRIBUTES = 0x80
+_FILE_SHARE_ALL = 7
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000  # lets CreateFileW open folders
+_FILE_REMOTE_PROTOCOL_INFO = 13
+_REMOTE_INFO_SIZE = 116  # sizeof(FILE_REMOTE_PROTOCOL_INFO)
+_ERROR_INVALID_PARAMETER = 87  # what the query answers for a path that isn't on a network share
+_RPI_FLAG_PRIVACY = 0x8  # the session encrypts
+_RPI_FLAG_INTEGRITY = 0x10  # the session signs
+_SMB2_SHAREFLAG_ENCRYPT_DATA = 0x8000  # the share requires encryption
+_kernel32.GetFileInformationByHandleEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+_kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+
+
+def remote_protocol(path: str) -> RemoteProtocol | None:
+    """The SMB session behind an existing file or folder, or None if it isn't on a network share
+    (GetFileInformationByHandleEx(FileRemoteProtocolInfo): needs no admin rights). Raises OSError."""
+    handle = _kernel32.CreateFileW(paths.extended(path), _FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL, None,
+                                   _OPEN_EXISTING, _FILE_FLAG_BACKUP_SEMANTICS, None)
+    if handle is None or handle == _INVALID_HANDLE:
+        code = ctypes.get_last_error()
+        raise OSError(0, error_text(code), path, code)
+    try:
+        buf = ctypes.create_string_buffer(_REMOTE_INFO_SIZE)
+        if not _kernel32.GetFileInformationByHandleEx(handle, _FILE_REMOTE_PROTOCOL_INFO, buf, len(buf)):
+            code = ctypes.get_last_error()
+            if code == _ERROR_INVALID_PARAMETER:
+                return None
+            raise OSError(0, error_text(code), path, code)
+    finally:
+        _kernel32.CloseHandle(handle)
+    major, minor, revision, _, flags = struct.unpack_from("<HHHHI", buf.raw, 8)
+    share_flags = struct.unpack_from("<I", buf.raw, 60)[0]  # after GenericReserved: Smb2.Server, .Share caps
+    return RemoteProtocol(f"{major}.{minor}.{revision}",
+                          bool(flags & _RPI_FLAG_PRIVACY or share_flags & _SMB2_SHAREFLAG_ENCRYPT_DATA),
+                          bool(flags & _RPI_FLAG_INTEGRITY))
 
 
 def error_text(code: int) -> str:

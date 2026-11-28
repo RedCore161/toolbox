@@ -5,6 +5,10 @@ child process, so the password is on no command line and in no process-creation 
 built from the Windows error code only -- never from exception text, which could hold the credentials --
 and scrubbed of the password (also in its repr-escaped forms) as a second line of defence. Exceptions
 raised here carry no chained exception. A connect waits at most 60 s; its result is cached for 60 s.
+
+A destination on a network share is only used over an encrypted SMB connection: Move doesn't read its
+copies back, and SMB encryption checks every packet (AES-GCM/CCM), so damage on the way is caught there.
+Windows says per open handle whether the session encrypts (winapi.remote_protocol, no admin rights).
 """
 from __future__ import annotations
 
@@ -21,6 +25,10 @@ from .paths import extended, norm
 
 SYNOLOGY = "synology"
 NOT_CONFIGURED = "not configured: set SYNOLOGY_* in .env"
+NOT_ENCRYPTED = ("the network connection isn't encrypted, and Move relies on that instead of reading every copy "
+                 "back; on the Synology set Control Panel > File Services > SMB > Advanced settings > "
+                 "Transport encryption mode to Force")
+CANT_CHECK = "can't check whether the connection to the network folder is encrypted: "
 PLACEHOLDER = "CHANGE_ME"
 CACHE_SECONDS = 60.0
 CONNECT_TIMEOUT = 60.0
@@ -108,6 +116,27 @@ def _connect(config: Config, connect: Connect) -> str | None:
     return f"not reachable: {_scrub(winapi.error_text(code), secret)}"
 
 
+def _probe(path: str) -> winapi.RemoteProtocol | None:
+    """The network session behind the nearest existing folder of `path`; None for a local drive (or when
+    nothing of it exists: the move's own checks report that). Raises OSError."""
+    p = norm(path)
+    while not os.path.exists(extended(p)):
+        up = ntpath.dirname(p)
+        if up == p:
+            return None
+        p = up
+    return winapi.remote_protocol(p)
+
+
+def encryption_problem(path: str) -> str | None:
+    """None if data moved into `path` is protected on the way: a local drive or an encrypted SMB session."""
+    try:
+        session = _probe(path)
+    except OSError as exc:
+        return CANT_CHECK + (exc.strerror or type(exc).__name__)
+    return NOT_ENCRYPTED if session is not None and not session.encrypted else None
+
+
 def _connect_error(config: Config, connect: Connect | None) -> str | None:
     """None if the Synology share can be used, else why not. Cached for 60 s."""
     if not _configured(config):
@@ -117,7 +146,7 @@ def _connect_error(config: Config, connect: Connect | None) -> str | None:
         cached = _cache.get(key)
         if cached is not None and _clock() - cached[0] < CACHE_SECONDS:
             return cached[1]
-        error = _connect(config, connect or winapi.add_connection)
+        error = _connect(config, connect or winapi.add_connection) or encryption_problem(synology_path(config))
         _cache[key] = (_clock(), error)
         return error
 
@@ -150,4 +179,8 @@ def resolve(config: Config, destination: str | None, connect: Connect | None = N
         return synology_path(config)
     if not is_absolute_folder(destination):
         raise DestinationError("must be an absolute folder path")
-    return norm(destination)
+    path = norm(destination)
+    problem = encryption_problem(path)
+    if problem:
+        raise DestinationError(problem)
+    return path

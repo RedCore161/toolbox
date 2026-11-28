@@ -9,6 +9,7 @@ from diskagent.api import create_app
 from diskagent.destinations import NOT_CONFIGURED, Destination, DestinationError
 from tests.conftest import TOKEN, make_config, make_services
 
+REAL_PROBE = destinations._probe  # conftest replaces it for every test
 SECRET = "pa\\ss'w\"rd-S3cret"  # a backslash and both quote kinds: escaped differently by repr()
 FORMS = (SECRET, repr(SECRET)[1:-1], SECRET.replace("\\", "\\\\"))
 
@@ -185,6 +186,66 @@ def test_resolve_folder_paths(tmp_path):
     for missing in (None, "", "  "):
         with pytest.raises(DestinationError, match="^no destination given$"):
             destinations.resolve(config, missing, connect=never_connect)
+
+
+# ---- the network connection must be encrypted (copies aren't read back) ------------------------
+ENCRYPTED = winapi.RemoteProtocol("3.1.1", encrypted=True, signed=True)
+PLAIN = winapi.RemoteProtocol("3.1.1", encrypted=False, signed=False)
+
+
+def test_unencrypted_synology_is_unavailable(tmp_path, monkeypatch):
+    probed = []
+    monkeypatch.setattr(destinations, "_probe", lambda path: probed.append(path) or PLAIN)
+    config = configured(tmp_path)
+    [d] = destinations.list_destinations(config, connect=FakeConnect(code=0))
+    assert (d.available, d.reason) == (False, destinations.NOT_ENCRYPTED)
+    assert probed == [r"\\nas\archive\toolbox-cleanup"]
+    with pytest.raises(DestinationError) as exc:
+        destinations.resolve(config, "synology", connect=FakeConnect(code=0))
+    assert str(exc.value) == destinations.NOT_ENCRYPTED
+    assert "Transport encryption mode" in destinations.NOT_ENCRYPTED
+
+    destinations.clear_cache()
+    monkeypatch.setattr(destinations, "_probe", lambda path: ENCRYPTED)
+    [d] = destinations.list_destinations(config, connect=FakeConnect(code=0))
+    assert (d.available, d.reason) == (True, "")
+
+
+def test_unencrypted_network_folder_is_refused(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    monkeypatch.setattr(destinations, "_probe", lambda path: PLAIN)
+    with pytest.raises(DestinationError) as exc:
+        destinations.resolve(config, r"\\server\share\x", connect=never_connect)
+    assert str(exc.value) == destinations.NOT_ENCRYPTED
+    monkeypatch.setattr(destinations, "_probe", lambda path: ENCRYPTED)
+    assert destinations.resolve(config, r"\\server\share\x", connect=never_connect) == r"\\server\share\x"
+    monkeypatch.setattr(destinations, "_probe", lambda path: None)  # a local drive
+    assert destinations.resolve(config, "D:\\Backup", connect=never_connect) == "D:\\Backup"
+
+
+def test_connection_that_cannot_be_checked_is_refused(tmp_path, monkeypatch):
+    def fails(path):
+        raise OSError(0, "The network path was not found", path, 53)
+
+    monkeypatch.setattr(destinations, "_probe", fails)
+    with pytest.raises(DestinationError) as exc:
+        destinations.resolve(make_config(tmp_path), r"\\server\share\x", connect=never_connect)
+    assert str(exc.value) == ("can't check whether the connection to the network folder is encrypted: "
+                              "The network path was not found")
+
+
+def test_probe_asks_the_nearest_existing_folder(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(winapi, "remote_protocol", lambda path: asked.append(path) or PLAIN)
+    (tmp_path / "a").mkdir()
+    assert REAL_PROBE(str(tmp_path / "a" / "b" / "c")) == PLAIN
+    assert asked == [str(tmp_path / "a")]
+
+
+def test_remote_protocol_of_a_local_folder_is_none(tmp_path):
+    assert winapi.remote_protocol(str(tmp_path)) is None
+    with pytest.raises(OSError):
+        winapi.remote_protocol(str(tmp_path / "missing"))
 
 
 def test_destinations_endpoint(tmp_path, monkeypatch):
