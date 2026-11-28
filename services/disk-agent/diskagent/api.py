@@ -418,8 +418,8 @@ def create_app(config: Config, services: Services | None = None) -> FastAPI:
         return [asdict(d) for d in destinations.list_destinations(config)]
 
     @app.get("/jobs")
-    def get_jobs():
-        return [asdict(j) for j in svc.jobs.list()]
+    def get_jobs(since: str | None = Query(None, max_length=64)):
+        return svc.jobs.changes(since)  # whole list without `since`, then only what changed
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str):

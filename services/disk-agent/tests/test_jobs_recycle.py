@@ -105,7 +105,7 @@ def test_jobs_api_409_payload(tree, api):
     assert r.status_code == 409
     body = r.json()
     assert body["detail"] and body["problems"] == [{"path": gone, "reason": "not found, rescan first"}]
-    assert api.get("/jobs").json() == []
+    assert api.get("/jobs").json()["jobs"] == []
     assert not tree.services.scan_state.job_running
     assert api.post("/jobs", json={"action": "recycle", "paths": []}).status_code == 422
     assert api.post("/jobs", json={"action": "shred", "paths": [a]}).status_code == 422
@@ -122,7 +122,7 @@ def test_jobs_api_roundtrip(tree, api):
     wait_finished(tree.services, job["id"])
     got = api.get(f"/jobs/{job['id']}").json()
     assert got["state"] == "done" and got["results"][0]["ok"] is True
-    assert [j["id"] for j in api.get("/jobs").json()] == [job["id"]]
+    assert [j["id"] for j in api.get("/jobs").json()["jobs"]] == [job["id"]]
     assert api.get("/jobs/nope").status_code == 404
     assert api.post("/jobs/nope/cancel").status_code == 404
     history = api.get("/history", params={"limit": 5}).json()

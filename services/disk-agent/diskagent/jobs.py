@@ -33,7 +33,7 @@ import threading
 import uuid
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from threading import Event
 from typing import Callable, Iterator, Literal
 
@@ -56,6 +56,7 @@ BIN_MARGIN_SHARE = 0.01
 BIN_MARGIN_MIN = 256 * 1024 ** 2
 MTIME_SLACK = 2.0  # FAT and network shares round timestamps
 JOBS_KEPT = 50
+REMOVALS_KEPT = 500  # trimmed job ids remembered for deltas; an older cursor gets the full list again
 _GB = 1024 ** 3
 log = logging.getLogger(__name__)
 _ATTR_DIRECTORY = 0x10
@@ -384,6 +385,25 @@ PREFLIGHT: dict[str, Callable[[Context, list[str], str | None], list[str]]] = {
 
 
 # ---- runner -----------------------------------------------------------------
+@dataclass(frozen=True)
+class _Seen:
+    """What a poll last saw of a job: the fields that change while it runs, and how many results it had."""
+    state: str
+    done_bytes: int
+    current: str
+    finished_at: float | None
+    results: int
+
+    @staticmethod
+    def of(job: Job) -> _Seen:
+        state = job.state  # first: the worker appends a result before it moves the state on
+        return _Seen(state, job.done_bytes, job.current, job.finished_at, len(job.results))
+
+    def fields(self) -> dict:
+        return {"state": self.state, "done_bytes": self.done_bytes, "current": self.current,
+                "finished_at": self.finished_at}
+
+
 class JobRunner:
     """FIFO job queue with one worker thread. `on_busy(bool)` reports whether jobs are queued or running."""
 
@@ -400,6 +420,16 @@ class JobRunner:
         self._exclusive = False
         self._running: Job | None = None
         self._worker: threading.Thread | None = None
+        # Change tracking for `changes()`. Jobs change outside the lock (the worker reports progress all the
+        # time), so changes are noticed when someone asks, by comparing each job with what was last seen.
+        self._epoch = uuid.uuid4().hex[:8]  # a cursor from an earlier agent run never matches
+        self._rev = 0
+        self._seen: dict[str, _Seen] = {}
+        self._born: dict[str, int] = {}  # rev at which a job was first seen
+        self._changed: dict[str, int] = {}  # rev of a job's last seen change
+        self._result_revs: dict[str, list[int]] = {}  # rev at which each of its results was first seen
+        self._removed: deque[tuple[int, str]] = deque()  # (rev, id) of trimmed jobs
+        self._removed_floor = 0  # removals at or before this rev are forgotten
 
     # ---- public -------------------------------------------------------
     def submit(self, action: str, paths: list[str], destination: str | None = None) -> Job:
@@ -436,6 +466,27 @@ class JobRunner:
     def list(self) -> list[Job]:
         with self._lock:
             return list(reversed(self._jobs.values()))[:JOBS_KEPT]
+
+    def changes(self, since: str | None) -> dict:
+        """The job list for polling. Without a usable cursor: {"cursor", "full": True, "jobs": [...]}, newest
+        first. With the cursor of an earlier answer: {"cursor", "full": False, "added": [whole new jobs],
+        "updated": [{id, state, done_bytes, current, finished_at, results_added}], "removed": [ids]}.
+        A cursor from another agent run, from the future or older than the remembered removals gets the full
+        list again, so a client can always just apply what it gets."""
+        with self._lock:
+            self._observe()
+            cursor = f"{self._epoch}:{self._rev}"
+            jobs = list(reversed(self._jobs.values()))
+            rev = self._since(since)
+            if rev is None:
+                return {"cursor": cursor, "full": True, "jobs": [self._whole(j) for j in jobs]}
+            return {
+                "cursor": cursor, "full": False,
+                "added": [self._whole(j) for j in jobs if self._born[j.id] > rev],
+                "updated": [self._update(j, rev) for j in jobs
+                            if self._born[j.id] <= rev < self._changed[j.id]],
+                "removed": [job_id for r, job_id in self._removed if r > rev],
+            }
 
     def cancel(self, job_id: str) -> Job:
         with self._lock:
@@ -483,6 +534,50 @@ class JobRunner:
         finished = [j.id for j in self._jobs.values() if j.state not in ("queued", "running")]
         for job_id in finished[:max(0, len(self._jobs) - JOBS_KEPT)]:
             del self._jobs[job_id]
+            if self._seen.pop(job_id, None) is None:
+                continue  # never reported, so no client needs to hear it is gone
+            for d in (self._born, self._changed, self._result_revs):
+                d.pop(job_id, None)
+            self._rev += 1
+            self._removed.append((self._rev, job_id))
+            while len(self._removed) > REMOVALS_KEPT:
+                self._removed_floor = self._removed.popleft()[0]
+
+    def _observe(self) -> None:
+        """Give every job that changed since it was last seen the next rev. State is read before the results:
+        the worker appends a result before it moves the state on, so a finished state comes with all of them."""
+        rev = self._rev + 1
+        for job in self._jobs.values():
+            seen = _Seen.of(job)
+            if self._seen.get(job.id) == seen:
+                continue
+            revs = self._result_revs.setdefault(job.id, [])
+            if job.id not in self._seen or seen.results < len(revs):  # new, or results replaced: send it whole
+                self._born[job.id] = rev
+                revs.clear()
+            revs.extend([rev] * (seen.results - len(revs)))
+            self._seen[job.id] = seen
+            self._changed[job.id] = rev
+            self._rev = rev
+
+    def _since(self, since: str | None) -> int | None:
+        epoch, _, rev = (since or "").partition(":")
+        if epoch != self._epoch or not rev.isdigit():
+            return None
+        n = int(rev)
+        return n if self._removed_floor <= n <= self._rev else None
+
+    def _whole(self, job: Job) -> dict:
+        seen = self._seen[job.id]
+        d = asdict(job)
+        d.update(seen.fields(), results=d["results"][:seen.results])
+        return d
+
+    def _update(self, job: Job, since: int) -> dict:
+        seen = self._seen[job.id]
+        revs = self._result_revs[job.id]
+        added = [asdict(r) for r, rev in zip(job.results, revs) if rev > since]
+        return {"id": job.id, **seen.fields(), "results_added": added}
 
     def _start_worker(self) -> None:
         if self._worker is None:
@@ -502,8 +597,8 @@ class JobRunner:
                 self._run(job)
             except Exception as exc:  # noqa: BLE001 - a runner bug must not kill the queue
                 log.exception("job %s %s crashed", job.id, job.action)
-                job.state = "failed"
                 job.results.append(ItemResult(job.current, False, None, 0, None, str(exc) or type(exc).__name__))
+                job.state = "failed"  # after the result: a reader that sees the state also sees the result
             finally:
                 job.current = ""
                 if job.finished_at is None:

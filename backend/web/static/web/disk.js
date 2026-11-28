@@ -30,6 +30,7 @@ const disk = {
   trail: [], // breadcrumb of opened folders: [{path, name}], "" = the scan roots
   selection: new Map(), // path -> {size, kind: "file" | "folder", row}
   jobs: [],
+  jobsCursor: null, // from the last jobs/ answer; with it the agent only sends what changed since
   watched: new Set(), // ids of jobs this page saw queued or running
   finished: [], // jobs that finished while watched, shown until dismissed
   destinations: [],
@@ -168,13 +169,14 @@ async function loadDisk() {
   try {
     disk.status = await diskApi("status/");
     if (!disk.status.agent?.ok) throw offline(disk.status.agent?.detail);
-    const [summary, jobs] = await Promise.all([diskApi("summary/"), diskApi("jobs/")]);
+    disk.jobsCursor = null; // opening the tab loads the whole job list once
+    const [summary] = await Promise.all([diskApi("summary/"), fetchJobs()]);
     $("#disk-login").hidden = $("#disk-offline").hidden = true;
     $("#disk-main").hidden = false;
     recovered();
     setMsg(msg, "");
     renderSummary(summary, { initial: true });
-    const busy = handleJobs(jobs);
+    const busy = handleJobs();
     await refreshLists();
     if (busy || summary.scan.state !== "idle") schedulePoll();
   } catch (err) {
@@ -754,7 +756,8 @@ async function submitAction(e) {
     const job = await diskApi("jobs/", { method: "POST", body });
     dialog.el.close();
     disk.watched.add(job.id);
-    disk.jobs = [job, ...disk.jobs.filter((j) => j.id !== job.id)];
+    // A poll may already have brought it, with newer progress: keep that. Otherwise the next poll replaces it.
+    if (!disk.jobs.some((j) => j.id === job.id)) disk.jobs = [job, ...disk.jobs];
     renderJobs();
     schedulePoll();
   } catch (err) {
@@ -801,15 +804,44 @@ async function submitEmpty(e) {
 
 // ───────────── jobs & polling ─────────────
 
-// Tracks job states; jobs that finish while watched get their results shown and the lists refreshed.
-// Returns whether a job is queued or running.
-function handleJobs(jobs) {
+// Brings disk.jobs (newest first) up to date: the whole list the first time, afterwards only what changed
+// since the cursor. List and cursor always change together, so two polls in flight can't apply a change twice.
+async function fetchJobs() {
+  const since = disk.jobsCursor;
+  const answer = await diskApi(since ? `jobs/?${query({ since })}` : "jobs/");
+  if (!answer.full && disk.jobsCursor !== since) return; // another poll got here first, with these changes
+  if (!applyJobChanges(answer)) applyJobChanges(await diskApi("jobs/")); // out of step: load it whole
+}
+
+// Applies one jobs/ answer to disk.jobs; false (and nothing changed) when it updates a job this page doesn't have.
+function applyJobChanges(answer) {
+  if (answer.full) {
+    disk.jobs = answer.jobs;
+    disk.jobsCursor = answer.cursor;
+    return true;
+  }
+  const byId = new Map(disk.jobs.map((j) => [j.id, j]));
+  for (const id of answer.removed) byId.delete(id);
+  for (const j of answer.added) byId.set(j.id, j);
+  for (const { results_added: added, ...fields } of answer.updated) {
+    const j = byId.get(fields.id);
+    if (!j) return false;
+    byId.set(j.id, { ...j, ...fields, results: [...j.results, ...added] });
+  }
+  disk.jobs = [...byId.values()].sort((a, b) => b.created_at - a.created_at);
+  disk.jobsCursor = answer.cursor;
+  return true;
+}
+
+// Tracks the states in disk.jobs; jobs that finish while watched get their results shown and the lists
+// refreshed. Returns whether a job is queued or running.
+function handleJobs() {
+  const jobs = disk.jobs;
   const finished = [];
   for (const j of jobs) {
     if (ACTIVE.includes(j.state)) disk.watched.add(j.id);
     else if (disk.watched.delete(j.id)) finished.push(j);
   }
-  disk.jobs = jobs;
   if (finished.length) {
     disk.finished = [...finished, ...disk.finished];
     for (const r of finished.flatMap((j) => j.results).filter((r) => r.ok)) {
@@ -876,10 +908,9 @@ function stopPolling() {
 // retries with backoff; only a login/token failure or an agent that is really down replace the tab.
 async function poll() {
   stopPolling();
-  let jobs;
   let summary;
   try {
-    [jobs, summary] = await Promise.all([diskApi("jobs/"), diskApi("summary/")]);
+    [, summary] = await Promise.all([fetchJobs(), diskApi("summary/")]);
   } catch (err) {
     if (isAuthFailure(err)) return showFailure(err);
     if (err.status === 503 && await agentDown()) return showFailure(offline(disk.status?.agent?.detail));
@@ -887,7 +918,7 @@ async function poll() {
   }
   recovered();
   renderSummary(summary); // also notices a finished scan
-  const jobsBusy = handleJobs(jobs);
+  const jobsBusy = handleJobs();
   if (jobsBusy) disk.awaitJobUntil = 0;
   if (jobsBusy || summary.scan.state !== "idle" || Date.now() < disk.awaitJobUntil) schedulePoll();
 }
