@@ -65,6 +65,8 @@ function render() {
   $("listen-hint").textContent = settings.monitor
     ? `You hear it on ${settings.monitor}.`
     : "You don't hear the output yourself.";
+  $("not-cable").hidden = !(cable && devices.monitors.includes(settings.output));
+  $("not-cable-name").textContent = settings.output || "";
   $("live").hidden = !on;
   if (on) {
     $("latency").textContent = `~${live.latency_ms} ms`;
@@ -134,6 +136,11 @@ async function loadDevices() {
 }
 
 const change = (settings) => act(() => api("PUT", "settings", settings));
+
+$("use-cable").addEventListener("click", async () => {
+  await change({ output: null });
+  if (status) renderDevices();
+});
 
 $("listen").addEventListener("click", async () => {
   await change({ monitor: status?.settings.monitor ? null : devices.default_monitor });
