@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live voice</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M8 13v6M12 9v14M16 6v20M20 10v12M24 13v6' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="static/app.css">
+  <script src="static/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Live voice</h1>
+      <span class="chip" id="models"><i></i><span>Connecting…</span></span>
+    </header>
+
+    <p class="notice" id="no-cable" hidden>
+      <strong>No virtual microphone installed.</strong>
+      Teams needs one to receive the changed voice. Install
+      <a href="https://vb-audio.com/Cable/" target="_blank" rel="noopener">VB-CABLE</a> (free for private use, a paid licence for work; run the setup as
+      administrator), restart the PC, then reload this page. Testing below already works without it.
+    </p>
+
+    <section class="card power">
+      <button id="power" class="switch" role="switch" aria-checked="false" aria-labelledby="power-label" disabled><span></span></button>
+      <div class="grow">
+        <h2 id="power-label">Off</h2>
+        <p class="hint" id="power-hint">The virtual microphone is silent.</p>
+      </div>
+      <dl id="live" hidden>
+        <div><dt>Delay</dt><dd id="latency">–</dd></div>
+        <div><dt>Conversion</dt><dd id="inference">–</dd></div>
+        <div><dt>Dropouts</dt><dd id="dropouts">0</dd></div>
+      </dl>
+      <div class="listen">
+        <button class="btn" id="listen" aria-pressed="false">Listen along</button>
+        <span class="hint" id="listen-hint"></span>
+      </div>
+      <div class="meters">
+        <span>Microphone</span><div class="meter"><div id="level-in"></div></div>
+        <span>Output</span><div class="meter"><div id="level-out"></div></div>
+      </div>
+    </section>
+    <p class="hint error" id="message" role="alert" hidden></p>
+
+    <section class="card">
+      <h2 id="mode-label">Voice</h2>
+      <div class="modes" role="radiogroup" aria-labelledby="mode-label" id="modes">
+        <button role="radio" data-mode="neural" aria-checked="false"><strong>Re-spoken</strong><span>Another voice says it, the way you say it: same pace, pauses and emphasis.</span></button>
+        <button role="radio" data-mode="robot" aria-checked="false"><strong>Robot</strong><span>Re-spoken by a machine, all on one pitch.</span></button>
+        <button role="radio" data-mode="female" aria-checked="false"><strong>Female voice</strong><span>Re-spoken by a woman, the way you say it.</span></button>
+        <button role="radio" data-mode="original" aria-checked="false"><strong>Original</strong><span>Your unchanged microphone, to switch back during a call.</span></button>
+      </div>
+      <div class="field" id="voice-field" hidden>
+        <label for="voice">Speaker</label>
+        <div class="row">
+          <select id="voice">
+            <option value="thorsten">Thorsten (built in)</option>
+            <option value="own">My own voice</option>
+          </select>
+          <button class="btn" id="own-record">Record my voice</button>
+          <button class="btn danger" id="own-delete" hidden>Delete</button>
+        </div>
+        <p class="hint" id="own-hint">Talk for 12 seconds. The recording stays on this PC.</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <div>
+          <h2>Test</h2>
+          <p class="hint" id="test-hint">Records 6 seconds and plays back the result. Nobody else hears it.</p>
+        </div>
+        <button class="btn primary" id="test" disabled>Record test</button>
+      </div>
+      <div id="test-result" hidden>
+        <label for="test-output">Changed</label><audio id="test-output" controls></audio>
+        <label for="test-input">Original</label><audio id="test-input" controls></audio>
+      </div>
+    </section>
+
+    <section class="card fields">
+      <div class="field">
+        <label for="input">Microphone</label>
+        <select id="input"></select>
+      </div>
+      <div class="field">
+        <label for="output">Output</label>
+        <select id="output"></select>
+      </div>
+      <div class="field">
+        <label for="monitor">Listen along on</label>
+        <select id="monitor"></select>
+        <p class="hint">Use headphones: through speakers the microphone picks it up again.</p>
+      </div>
+      <div class="field">
+        <label for="volume">Output volume <output id="volume-out">0 dB</output></label>
+        <input type="range" id="volume" min="-20" max="20" step="1" value="0">
+      </div>
+      <button class="btn" id="refresh">Refresh devices</button>
+    </section>
+
+    <section class="card" id="teams" hidden>
+      <h2>In Teams</h2>
+      <p>Settings → Devices → Microphone → <strong id="teams-device"></strong>. Turn noise suppression off there if words get cut.</p>
+    </section>
+  </main>
+</body>
+</html>

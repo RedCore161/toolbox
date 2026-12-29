@@ -20,6 +20,8 @@
       <button role="tab" class="tab" data-tab="snippets" aria-selected="false">Snippets</button>
       <button role="tab" class="tab" data-tab="disk" aria-selected="false">Disk cleanup</button>
     </nav>
+    <!-- Its own page, served by the voice agent on this PC: works without Docker. -->
+    <a class="tab-link" href="http://127.0.0.1:8766/" target="_blank" rel="noopener">Live voice ↗</a>
     <div class="status" id="status" aria-live="polite">
       <!-- Speech and vision run on demand: click to start or stop. -->
       <button class="chip" data-service="stt"><i></i>Speech</button>

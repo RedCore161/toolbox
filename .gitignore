@@ -6,3 +6,4 @@ backend/staticfiles/
 .superpowers/
 docs/superpowers/
 services/disk-agent/.venv/
+services/voice-agent/.venv/
