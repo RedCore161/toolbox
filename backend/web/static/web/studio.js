@@ -1889,6 +1889,6 @@ function onAudioTab() {
   if (!studio.recentLoaded) refreshRecent();
   scheduleDraw();
 }
-$('.tab[data-tab="audio"]').addEventListener("click", onAudioTab);
+document.addEventListener("tabshown", (e) => e.detail === "audio" && onAudioTab());
 if (!$("#tab-audio").hidden) onAudioTab();
 syncDom();

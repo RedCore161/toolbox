@@ -1,0 +1,8 @@
+{# A module's services with their state; app.js fills in state, title and the Start/Stop button. #}
+{% for service, label in module.services.items %}
+<div class="service" data-service="{{ service }}">
+  <i class="status-dot"></i><span class="service-name">{{ label }}</span>
+  <span class="service-state">Checking…</span>
+  <button class="btn small" type="button" hidden></button>
+</div>
+{% endfor %}

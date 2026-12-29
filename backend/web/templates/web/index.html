@@ -11,31 +11,48 @@
   <script src="{% static 'web/studio.js' %}" defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <h1>Toolbox</h1>
-    <nav class="tabs" role="tablist">
-      <button role="tab" class="tab" data-tab="speech" aria-selected="true">Speech to text</button>
-      <button role="tab" class="tab" data-tab="vision" aria-selected="false">Image tools</button>
-      <button role="tab" class="tab" data-tab="audio" aria-selected="false">Audio studio</button>
-      <button role="tab" class="tab" data-tab="snippets" aria-selected="false">Snippets</button>
-      <button role="tab" class="tab" data-tab="disk" aria-selected="false">Disk cleanup</button>
-    </nav>
-    <!-- Its own page, served by the voice agent on this PC: works without Docker. -->
-    <a class="tab-link" href="http://127.0.0.1:8766/" target="_blank" rel="noopener">Live voice ↗</a>
-    <div class="status" id="status" aria-live="polite">
-      <!-- Speech and vision run on demand: click to start or stop. -->
-      <button class="chip" data-service="stt"><i></i>Speech</button>
-      <button class="chip" data-service="vision"><i></i>Vision</button>
-      <button class="chip" data-service="stems"><i></i>Stems</button>
-      <button class="chip" data-service="voice"><i></i>Voice</button>
-      <span class="chip" data-service="vault"><i></i>Vault</span>
-      <span class="chip" data-service="disk"><i></i>Disk</span>
-    </div>
-  </header>
+  {% include "web/_icons.html" %}
+  <nav class="sidebar" aria-label="Modules">
+    <a class="nav-link brand" href="#/home" data-tab="home"><svg class="icon"><use href="#icon-home"/></svg><span>Toolbox</span></a>
+    {% for key, module in modules.items %}
+    {% if module.url %}
+    <a class="nav-link" href="{{ module.url }}" target="_blank" rel="noopener">
+      <svg class="icon"><use href="#icon-{{ key }}"/></svg><span>{{ module.name }}</span><svg class="icon external"><use href="#icon-external"/></svg>
+    </a>
+    {% else %}
+    <a class="nav-link" href="#/{{ key }}" data-tab="{{ key }}">
+      <svg class="icon"><use href="#icon-{{ key }}"/></svg><span>{{ module.name }}</span><i class="status-dot"></i>
+    </a>
+    {% endif %}
+    {% endfor %}
+  </nav>
 
   <main>
+    <!-- ───────────── Overview ───────────── -->
+    <section class="panel" id="tab-home">
+      <header class="module-head"><h1 tabindex="-1">Overview</h1></header>
+      <div class="modules">
+        {% for key, module in modules.items %}
+        <article class="card module">
+          <svg class="icon"><use href="#icon-{{ key }}"/></svg>
+          {% if module.url %}
+          <h2><a href="{{ module.url }}" target="_blank" rel="noopener">{{ module.name }}<svg class="icon external"><use href="#icon-external"/></svg></a></h2>
+          {% else %}
+          <h2><a href="#/{{ key }}">{{ module.name }}</a></h2>
+          {% endif %}
+          <p>{{ module.summary }}</p>
+          <div class="services">
+            {% if module.note %}<small>{{ module.note }}</small>{% endif %}
+            {% include "web/_services.html" %}
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+
     <!-- ───────────── Speech to text ───────────── -->
-    <section class="panel" id="tab-speech">
+    <section class="panel" id="tab-speech" hidden>
+      {% include "web/_module_head.html" with module=modules.speech %}
       <div class="card controls">
         <div class="field grow">
           <label for="mic">Microphone</label>
@@ -79,6 +96,7 @@
 
     <!-- ───────────── Image tools ───────────── -->
     <section class="panel" id="tab-vision" hidden>
+      {% include "web/_module_head.html" with module=modules.vision %}
       <div class="vision-grid">
         <div class="card">
           <label class="drop" id="drop">
@@ -161,6 +179,7 @@
 
     <!-- ───────────── Audio studio ───────────── -->
     <section class="panel" id="tab-audio" hidden>
+      {% include "web/_module_head.html" with module=modules.audio %}
       <div class="card audio-input">
         <label class="drop drop-compact" id="audio-drop">
           <input type="file" id="audio-files" accept="audio/*,video/*,.webm,.mkv,.mp4,.m4a,.flac,.ogg,.opus" multiple hidden>
@@ -304,10 +323,11 @@
 
     <!-- ───────────── Snippets ───────────── -->
     <section class="panel" id="tab-snippets" hidden>
+      {% include "web/_module_head.html" with module=modules.snippets %}
       <div class="card" id="snip-login" hidden>
         <p>Snippets can hold credentials, so they need a login.</p>
         <div class="row">
-          <a class="btn primary" href="/admin/login/?next=/">Log in</a>
+          <a class="btn primary" href="/admin/login/?next=/%23/snippets">Log in</a>
           <small>No user yet? <code>docker compose exec backend python manage.py createsuperuser</code></small>
         </div>
       </div>
@@ -396,10 +416,11 @@
 
     <!-- ───────────── Disk cleanup ───────────── -->
     <section class="panel disk" id="tab-disk" hidden>
+      {% include "web/_module_head.html" with module=modules.disk %}
       <div class="card" id="disk-login" hidden>
         <p>Disk cleanup lists your files and can delete them, so it needs a login.</p>
         <div class="row">
-          <a class="btn primary" href="/admin/login/?next=/">Log in</a>
+          <a class="btn primary" href="/admin/login/?next=/%23/disk">Log in</a>
           <small>No user yet? <code>docker compose exec backend python manage.py createsuperuser</code></small>
         </div>
       </div>

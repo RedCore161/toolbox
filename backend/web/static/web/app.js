@@ -75,27 +75,72 @@ function storage(key, value) {
   } catch { /* private mode etc. */ }
 }
 
-// ───────────── tabs ─────────────
+// ───────────── navigation ─────────────
 
-// Opening a tab wakes its model service so it is (nearly) ready by the time it's used.
+// Opening a module wakes its model service so it is (nearly) ready by the time it's used.
 const TAB_SERVICE = { speech: "stt", vision: "vision", audio: "stems" };
 
+// Every module has an address, /#/<name>, so reload, bookmarks and the back button work. The slash keeps the
+// browser from scrolling to an element whose id happens to match.
+const currentTab = () => location.hash.replace(/^#\/?/, "") || "home";
+
 function showTab(name) {
-  if (!$(`#tab-${name}`)) name = "speech";
-  $$(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.tab === name)));
+  if (!$$(".panel").some((p) => p.id === `tab-${name}`)) name = "home";
+  document.title = "Toolbox";
+  $$(".nav-link[data-tab]").forEach((link) => {
+    if (link.dataset.tab !== name) return link.removeAttribute("aria-current");
+    link.setAttribute("aria-current", "page");
+    link.scrollIntoView({ block: "nearest", inline: "center" }); // narrow screens: the sidebar scrolls sideways
+    if (name !== "home") document.title = `${link.textContent.trim()} · Toolbox`;
+  });
   $$(".panel").forEach((p) => (p.hidden = p.id !== `tab-${name}`));
-  storage("tab", name);
   wake(TAB_SERVICE[name]);
   if (name === "snippets") loadSnippets();
   document.dispatchEvent(new CustomEvent("tabshown", { detail: name }));
 }
-$$(".tab").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
+
+window.addEventListener("hashchange", () => {
+  showTab(currentTab());
+  window.scrollTo(0, 0);
+  // Into the module, so the keyboard (studio shortcuts, Tab) doesn't stay on the link that was clicked.
+  $(".panel:not([hidden]) h1").focus({ preventScroll: true });
+});
 
 // ───────────── service health ─────────────
 
 // Docker state per on-demand service: running, exited, created, missing, unmanaged (no Docker control), unknown.
 const serviceState = {};
 const STOPPED = ["exited", "created", "dead"];
+const STATUS_TEXT = { ok: "Ready", loading: "Starting…", off: "Stopped", down: "Unavailable" };
+
+// A service shows up twice: on its overview card and in its module's header.
+const serviceRows = (service) => $$(`.service[data-service="${service}"]`);
+
+function paintService(service, status, { text = STATUS_TEXT[status], title = "", action = "", busy = false } = {}) {
+  for (const row of serviceRows(service)) {
+    row.dataset.status = status;
+    row.title = title;
+    row.querySelector(".service-state").textContent = text;
+    const button = row.querySelector("button");
+    button.hidden = !action;
+    button.disabled = busy;
+    button.dataset.action = action;
+    button.textContent = action === "stop" ? "Stop" : "Start";
+    button.setAttribute("aria-label", `${button.textContent} ${row.querySelector(".service-name").textContent}`);
+  }
+  paintNav();
+}
+
+// The sidebar has one dot per module: the liveliest state among its services.
+function paintNav() {
+  $$(".nav-link[data-tab]").forEach((link) => {
+    const states = $$(`#tab-${link.dataset.tab} > .module-head .service`).map((row) => row.dataset.status);
+    const status = ["loading", "ok", "off", "down"].find((s) => states.includes(s));
+    if (!status) return;
+    link.dataset.status = status;
+    link.title = STATUS_TEXT[status];
+  });
+}
 
 let healthTimer;
 async function pollHealth() {
@@ -103,51 +148,53 @@ async function pollHealth() {
   try {
     health = await (await fetch("/api/health/")).json();
   } catch { /* backend unreachable */ }
-  let busy = false;
+  let anyLoading = false;
   for (const service of ["stt", "vision", "stems", "voice", "vault", "disk"]) {
     const info = health?.[service];
     const state = info?.state;
-    const chip = $(`.chip[data-service="${service}"]`);
     if (state) serviceState[service] = state;
     const off = STOPPED.includes(state);
     const loading = !info?.ok && (state === "running" || /loading/.test(info?.detail ?? ""));
-    busy ||= loading;
-    chip.className = `chip ${info?.ok ? "ok" : off ? "off" : loading ? "loading" : "down"}`;
-    let title = info?.ok ? (info.device ?? info.languages?.join(", ") ?? info.fingerprint ?? "ok") : info?.detail ?? "unreachable";
-    if (off) title = "stopped, click to start";
-    else if (state === "missing") title = "no container: docker compose --profile ondemand create";
-    else if (info?.ok && state === "running") title += ", click to stop";
-    else if (service === "disk" && !info?.ok) title = "not running: start services\\disk-agent\\start-agent.ps1";
-    chip.title = title;
+    anyLoading ||= loading;
+    const options = {
+      action: state === "running" ? "stop" : off ? "start" : "",
+      title: info?.ok ? (info.device ?? info.languages?.join(", ") ?? info.fingerprint ?? "") : info?.detail ?? "unreachable",
+    };
+    if (off) options.title = "Starts by itself when it's needed";
+    else if (state === "missing") {
+      options.text = "Not installed";
+      options.title = "No container: docker compose --profile ondemand create";
+    } else if (service === "disk" && health && !info?.ok) {
+      options.text = "Not running";
+      options.title = "Start services\\disk-agent\\start-agent.ps1";
+    }
+    paintService(service, info?.ok ? "ok" : off ? "off" : loading ? "loading" : "down", options);
   }
   if (health?.stt?.languages) fillLanguages(health.stt.languages, health.stt.default);
   if (health) document.dispatchEvent(new CustomEvent("health", { detail: health }));
   clearTimeout(healthTimer);
   // Poll quickly while a service boots; slowly otherwise, to notice idle shutdowns.
-  healthTimer = setTimeout(pollHealth, busy ? 3_000 : 30_000);
+  healthTimer = setTimeout(pollHealth, anyLoading ? 3_000 : 30_000);
 }
 
 async function controlService(service, action) {
-  const chip = $(`.chip[data-service="${service}"]`);
-  chip.className = "chip loading";
+  paintService(service, "loading", { text: action === "stop" ? "Stopping…" : "Starting…", action, busy: true });
+  let failure = "";
   try {
     serviceState[service] = (await api(`/api/services/${service}/${action}/`, { method: "POST" })).state;
   } catch (err) {
-    if (err.status !== 404) chip.title = err.message; // 404: Docker control disabled
+    if (err.status !== 404) failure = err.message; // 404: Docker control disabled
   }
-  pollHealth();
+  await pollHealth();
+  if (failure) serviceRows(service).forEach((row) => (row.title = failure));
 }
 
 function wake(service) {
   if (service && !["running", "missing", "unmanaged"].includes(serviceState[service])) controlService(service, "start");
 }
 
-$$("button.chip").forEach((chip) =>
-  chip.addEventListener("click", () => {
-    const { service } = chip.dataset;
-    if (serviceState[service] === "running") controlService(service, "stop");
-    else if (STOPPED.includes(serviceState[service])) controlService(service, "start");
-  }),
+$$(".service button").forEach((button) =>
+  button.addEventListener("click", () => controlService(button.closest(".service").dataset.service, button.dataset.action)),
 );
 
 function fillLanguages(languages, fallback) {
@@ -732,5 +779,5 @@ async function importSnippets(document, passphrase = "") {
 
 // ───────────── start ─────────────
 
-showTab(storage("tab") || "speech");
+showTab(currentTab());
 pollHealth();

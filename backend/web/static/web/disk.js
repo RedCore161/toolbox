@@ -614,7 +614,7 @@ function renderGating() {
   $$("#disk-bar [data-action]").forEach((b) => (b.disabled = !ok || (b.dataset.action === "recycle" && !bin)));
   $("#disk-bar [data-action=recycle]").title = bin ? "" : "Recycle Bin unavailable";
   $("#disk-bar-note").replaceChildren(...(ok || !disk.status ? [] : [`${NOT_LOCAL} Open `,
-    el("a", { href: disk.status.local_url }, disk.status.local_url), " there."]));
+    el("a", { href: `${disk.status.local_url}#/disk` }, disk.status.local_url), " there."]));
   const empty = $("#disk-empty");
   empty.disabled = !ok || !bin || bin.count === 0;
   empty.title = !ok ? `${NOT_LOCAL} Open ${disk.status?.local_url ?? ""} there.` : !bin ? "Recycle Bin unavailable" : "";
