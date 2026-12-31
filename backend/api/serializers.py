@@ -1,7 +1,9 @@
+import json
+
 from django.core.files.storage import default_storage
 from rest_framework import serializers
 
-from .models import AudioJob, ImageJob, Transcription
+from .models import AudioJob, ImageJob, TranceTrack, Transcription
 
 VISION_TASKS = [
     "detection", "referring", "point", "count_box", "count_point",
@@ -26,6 +28,11 @@ class SeparateInput(serializers.Serializer):
 class VoiceInput(serializers.Serializer):
     source = serializers.FileField(help_text="the message: what to say and how (any format ffmpeg reads)")
     voice = serializers.FileField(help_text="a recording of the target speaker; 10 s of its speech are used")
+
+
+class TranceVoiceInput(serializers.Serializer):
+    source = serializers.FileField(help_text="a short recording of someone speaking (any format ffmpeg reads)")
+    voice = serializers.ChoiceField(["kerstin", "thorsten"], help_text="api/voices/<voice>.flac")
 
 
 class VoiceMessageInput(serializers.Serializer):
@@ -110,6 +117,28 @@ class AudioJobSerializer(serializers.ModelSerializer):
 
     def get_output_urls(self, job):
         return _output_urls(self, job.outputs)
+
+
+class TranceTrackListSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TranceTrack
+        fields = ["id", "name", "created_at", "updated_at"]
+
+
+class TranceTrackSerializer(serializers.ModelSerializer):
+    MAX_SONG_BYTES = 16_000_000  # about 100 kB, and up to 1.2 MB for each of the vocals (six, twice with an AI voice)
+
+    class Meta:
+        model = TranceTrack
+        fields = ["id", "name", "song", "created_at", "updated_at"]
+
+    def validate_song(self, song):
+        """Only the outline: the page checks every value when it opens a track."""
+        if not (isinstance(song, dict) and isinstance(song.get("channels"), dict) and isinstance(song.get("sections"), list)):
+            raise serializers.ValidationError("Not a Trance studio track.")
+        if len(json.dumps(song)) > self.MAX_SONG_BYTES:
+            raise serializers.ValidationError("The track is too large.")
+        return song
 
 
 class ImageJobSerializer(serializers.ModelSerializer):

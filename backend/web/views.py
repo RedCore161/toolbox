@@ -21,6 +21,11 @@ MODULES = {
         "summary": "Split songs into stems, edit and mix tracks, convert voices.",
         "services": {"stems": "Stems", "voice": "Voice"},
     },
+    "trance": {
+        "name": "Trance studio",
+        "summary": "Compose goa and trance: synths, 303, drums, your own vocals, WAV export.",
+        "note": "Runs in the browser; only the AI voices need a service",
+    },
     "live": {
         "name": "Live voice",
         "summary": "Change your microphone's voice during a call.",

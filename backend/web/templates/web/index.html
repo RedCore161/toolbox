@@ -9,6 +9,10 @@
   <script src="{% static 'web/app.js' %}" defer></script>
   <script src="{% static 'web/disk.js' %}" defer></script>
   <script src="{% static 'web/studio.js' %}" defer></script>
+  <script src="{% static 'web/trance-engine.js' %}" defer></script>
+  <script src="{% static 'web/trance-voice.js' %}" defer></script>
+  <script src="{% static 'web/trance-songs.js' %}" defer></script>
+  <script src="{% static 'web/trance.js' %}" defer></script>
 </head>
 <body>
   {% include "web/_icons.html" %}
@@ -21,7 +25,7 @@
     </a>
     {% else %}
     <a class="nav-link" href="#/{{ key }}" data-tab="{{ key }}">
-      <svg class="icon"><use href="#icon-{{ key }}"/></svg><span>{{ module.name }}</span><i class="status-dot"></i>
+      <svg class="icon"><use href="#icon-{{ key }}"/></svg><span>{{ module.name }}</span>{% if module.services %}<i class="status-dot"></i>{% endif %}
     </a>
     {% endif %}
     {% endfor %}
@@ -319,6 +323,189 @@
           </div>
         </div>
       </template>
+    </section>
+
+    <!-- ───────────── Trance studio ───────────── -->
+    <section class="panel" id="tab-trance" hidden
+      data-engine="{% static 'web/trance-engine.js' %}" data-render="{% static 'web/trance-render.js' %}">
+      {% include "web/_module_head.html" with module=modules.trance %}
+      <div class="card tc-files">
+        <div class="field">
+          <label for="tc-style">New track</label>
+          <div class="row">
+            <select id="tc-style"></select>
+            <select id="tc-length" aria-label="Length of the new track">
+              <option value="full">Full length</option>
+              <option value="short">30 seconds</option>
+            </select>
+            <button class="btn" id="tc-new" title="Composes a complete track in this style, a different one each time. Your vocals move into it.">Create</button>
+          </div>
+        </div>
+        <div class="field grow">
+          <label for="tc-name">Track name</label>
+          <div class="row">
+            <input class="grow" id="tc-name" maxlength="100" autocomplete="off">
+            <button class="btn" id="tc-save">Save</button>
+            <button class="btn ghost" id="tc-save-copy" title="Save as another track and keep the old one" hidden>Save copy</button>
+          </div>
+        </div>
+        <div class="field grow">
+          <label for="tc-saved">Saved tracks</label>
+          <div class="row">
+            <select id="tc-saved"><option value="">—</option></select>
+            <button class="btn ghost" id="tc-open" disabled>Open</button>
+            <button class="btn ghost danger" id="tc-delete" disabled title="Delete from the server">Delete</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="tc-export-what">Export</label>
+          <div class="row">
+            <select id="tc-export-what">
+              <option value="mix">Whole track (WAV)</option>
+              <option value="section">Selected section (WAV)</option>
+              <option value="stems">One WAV per channel (ZIP)</option>
+              <option value="studio">Open in Audio studio</option>
+            </select>
+            <button class="btn" id="tc-export">Export</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="tc-file-open">Project file</label>
+          <div class="row">
+            <label class="btn ghost file-btn" title="Open a .trance.json file">Open…
+              <input type="file" id="tc-file-open" accept=".json,application/json" hidden></label>
+            <button class="btn ghost" id="tc-file-save" title="Download this track as a file, to back it up or move it to another toolbox">Download</button>
+          </div>
+        </div>
+      </div>
+      <p class="hint" id="tc-msg" role="status"></p>
+
+      <div class="card studio">
+        <div class="transport">
+          <button class="btn icon" id="tc-play" title="Play from the selected section / stop (Space)" aria-label="Play">▶</button>
+          <button class="btn ghost" id="tc-loop" aria-pressed="false" title="Repeat the selected section (L)">⟲ Loop section</button>
+          <span class="clock" id="tc-time"></span>
+          <div class="meter master-meter" title="Master level" aria-hidden="true"><div id="tc-level"></div></div>
+          <label class="inline">BPM <input type="number" id="tc-bpm" min="60" max="200" step="1"></label>
+          <label class="inline">Key <select id="tc-key"></select></label>
+          <label class="inline">Scale <select id="tc-scale"></select></label>
+          <label class="inline" title="Delays every second sixteenth">Swing <input type="range" id="tc-swing" min="0" max="0.6" step="0.02"></label>
+          <button class="btn ghost icon small" id="tc-undo" disabled title="Undo (Ctrl+Z)" aria-label="Undo">↶</button>
+          <button class="btn ghost icon small" id="tc-redo" disabled title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
+        </div>
+
+        <div class="tc-tools">
+          <div class="disk-seg" id="tc-brushes" role="radiogroup" aria-label="What a click on a cell does">
+            <button type="button" role="radio" data-brush="select" title="Click a cell to select it">Select</button>
+            <button type="button" role="radio" data-brush="0" title="Click or drag over cells: play pattern A">A</button>
+            <button type="button" role="radio" data-brush="1" title="Click or drag over cells: play pattern B">B</button>
+            <button type="button" role="radio" data-brush="2" title="Click or drag over cells: play pattern C">C</button>
+            <button type="button" role="radio" data-brush="3" title="Click or drag over cells: play pattern D">D</button>
+            <button type="button" role="radio" data-brush="up" title="The filter opens over the section (again: take it away)">Filter ↗</button>
+            <button type="button" role="radio" data-brush="down" title="The filter closes over the section (again: take it away)">Filter ↘</button>
+            <button type="button" role="radio" data-brush="erase" title="Silence cells">Erase</button>
+          </div>
+          <div class="row tc-section-tools" role="group" aria-label="Selected section">
+            <input id="tc-section-name" maxlength="100" aria-label="Section name" autocomplete="off">
+            <select id="tc-section-bars" aria-label="Section length"></select>
+            <button class="btn ghost icon small" id="tc-section-left" title="Move the section to the left" aria-label="Move the section to the left">←</button>
+            <button class="btn ghost icon small" id="tc-section-right" title="Move the section to the right" aria-label="Move the section to the right">→</button>
+            <button class="btn ghost small" id="tc-section-copy" title="Copy this section">Duplicate</button>
+            <button class="btn ghost small" id="tc-section-add" title="Add an empty section after this one">Add</button>
+            <button class="btn ghost small danger" id="tc-section-delete" title="Delete this section">Delete</button>
+          </div>
+        </div>
+
+        <div class="tc-arrange" id="tc-arrange">
+          <div class="tc-grid" id="tc-grid"></div>
+          <div class="playhead" id="tc-playhead" hidden></div>
+        </div>
+        <p class="hint studio-keys">
+          <span><kbd>Space</kbd> play / stop</span>
+          <span><kbd>L</kbd> loop the section</span>
+          <span><kbd>1</kbd>–<kbd>4</kbd> pattern A–D in the selected cell</span>
+          <span><kbd>F</kbd> filter opens / closes there</span>
+          <span><kbd>Del</kbd> silence it</span>
+          <span><kbd>M</kbd> mute, <kbd>S</kbd> solo the channel</span>
+          <span><kbd>Ctrl</kbd>+<kbd>Z</kbd> undo</span>
+        </p>
+      </div>
+
+      <div class="card studio">
+        <div class="tc-tools">
+          <h2>Your vocals</h2>
+          <button class="record small" type="button" id="tc-record" aria-pressed="false" title="Up to 10 seconds from the microphone"><span class="dot"></span><span class="label">Record</span></button>
+          <label class="btn ghost small file-btn" title="Use a clip you already have">Audio file…
+            <input type="file" id="tc-vocal-file" accept="audio/*,video/*" hidden></label>
+        </div>
+        <p class="hint" id="tc-vocal-msg" role="status"></p>
+        <p class="hint" id="tc-vocal-empty">Say or sing something short, up to 10 seconds. Then choose the voice, where it plays and how it echoes.</p>
+        <div id="tc-vocal-list"></div>
+        <div class="tc-sound" id="tc-vocal-effects">
+          <div>
+            <div class="row between"><label for="tc-vocal-preset">Echo and effects</label><select id="tc-vocal-preset"></select></div>
+            <div class="tc-controls" id="tc-vocal-echo"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card studio">
+        <div class="tc-tools">
+          <h2 id="tc-channel"></h2>
+          <div class="disk-seg" id="tc-tabs" role="radiogroup" aria-label="Pattern">
+            <button type="button" role="radio">A</button><button type="button" role="radio">B</button>
+            <button type="button" role="radio">C</button><button type="button" role="radio">D</button>
+          </div>
+          <select id="tc-bars" aria-label="Pattern length"></select>
+          <button class="btn small" id="tc-generate" title="A new idea for this pattern, in the track's key and style">Generate</button>
+          <button class="btn ghost small" id="tc-copy">Copy</button>
+          <button class="btn ghost small" id="tc-paste" disabled>Paste</button>
+          <button class="btn ghost small" id="tc-clear">Clear</button>
+          <div class="row edit-tools" id="tc-transpose">
+            <button class="btn ghost small" type="button" data-by="1" title="All notes one scale step up">Up</button>
+            <button class="btn ghost small" type="button" data-by="-1" title="All notes one scale step down">Down</button>
+            <button class="btn ghost small" type="button" data-by="7" title="All notes one octave up">+ Octave</button>
+            <button class="btn ghost small" type="button" data-by="-7" title="All notes one octave down">− Octave</button>
+          </div>
+          <button class="btn small" id="tc-use" title="Play this pattern in the selected section" hidden></button>
+        </div>
+
+        <div class="tc-steps" id="tc-steps"></div>
+        <div class="tc-roll" id="tc-roll">
+          <canvas id="tc-roll-keys" aria-hidden="true"></canvas>
+          <div class="tc-roll-scroll" id="tc-roll-scroll">
+            <canvas id="tc-roll-canvas" tabindex="0" role="application" aria-label="Piano roll: arrow keys move the selected note, Shift and arrows change its length, Delete removes it"></canvas>
+            <div class="playhead" id="tc-roll-head" hidden></div>
+          </div>
+        </div>
+        <div class="row wrap" id="tc-note-tools">
+          <button class="btn ghost small" id="tc-accent" aria-pressed="false" disabled title="Louder; on bass and acid the filter also opens further (A)">Accent</button>
+          <button class="btn ghost small" id="tc-slide" aria-pressed="false" disabled title="Glide into this note from the one before (S)">Slide</button>
+          <button class="btn ghost small danger" id="tc-note-delete" disabled>Delete note</button>
+        </div>
+        <p class="hint" id="tc-help-hits">Click a step: normal, accent, soft, off. Drag to fill several.</p>
+        <p class="hint" id="tc-help-roll">Click to add a note, drag to move it, drag its right edge to change its length. Double-click or right-click removes it.
+          All rows belong to the scale, so nothing sounds off-key.</p>
+        <p class="hint" id="tc-help-vocal">Each row is one of your recordings. Click to let it start there; a shorter note cuts it off, so it can be chopped.
+          Pattern A is for quiet parts, B leads into the drop, C starts on the drop, D is free: Generate chops a recording up.</p>
+        <p class="hint" id="tc-used"></p>
+
+        <div class="tc-sound">
+          <div>
+            <div class="row between"><label for="tc-preset">Sound</label><select id="tc-preset"></select></div>
+            <div class="tc-controls" id="tc-params"></div>
+          </div>
+          <div>
+            <div class="tc-label">Mixer</div>
+            <div class="tc-controls" id="tc-strip"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card studio">
+        <h2>Shared effects and master</h2>
+        <div class="tc-controls" id="tc-mix"></div>
+      </div>
     </section>
 
     <!-- ───────────── Snippets ───────────── -->

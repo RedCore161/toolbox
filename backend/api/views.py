@@ -1,12 +1,12 @@
 import json
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from django.conf import settings
 from django.core.files.base import ContentFile, File
 from django.core.files.storage import default_storage
 from django.core.serializers.json import DjangoJSONEncoder
-from django.http import FileResponse
+from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from PIL import Image
@@ -18,7 +18,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import clients, containers, disk, downloads, imaging, transcode
-from .models import AudioJob, ImageJob, Snippet, Transcription
+from .models import AudioJob, ImageJob, Snippet, TranceTrack, Transcription
 from .serializers import (
     AnalyzeInput,
     AudioJobSerializer,
@@ -31,6 +31,9 @@ from .serializers import (
     SnippetImportInput,
     SnippetImportItem,
     SnippetInput,
+    TranceTrackListSerializer,
+    TranceTrackSerializer,
+    TranceVoiceInput,
     TranscribeInput,
     TranscriptionSerializer,
     VoiceInput,
@@ -267,6 +270,33 @@ class AudioJobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.D
             if path:
                 default_storage.delete(path)
         job.delete()
+
+
+class TranceVoiceView(APIView):
+    """POST source (a short recording) + voice (one of the reference voices) -> the same words, spoken with that
+    voice (FLAC). Nothing is stored: the Trance studio keeps it in the track."""
+
+    voices = Path(__file__).parent / "voices"
+
+    def post(self, request):
+        data = TranceVoiceInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        name = f"{data.validated_data['voice']}.flac"
+        with (self.voices / name).open("rb") as sample:
+            with clients.convert_voice(data.validated_data["source"], File(sample, name=name)) as (_, archive):
+                return HttpResponse(archive.read("converted.flac"), content_type="audio/flac")
+
+
+class TranceTrackViewSet(viewsets.ModelViewSet):
+    """Saved tracks of the Trance studio. The list leaves out the songs themselves."""
+
+    queryset = TranceTrack.objects.all()
+
+    def get_queryset(self):
+        return super().get_queryset().defer("song") if self.action == "list" else super().get_queryset()
+
+    def get_serializer_class(self):
+        return TranceTrackListSerializer if self.action == "list" else TranceTrackSerializer
 
 
 class TranscriptionViewSet(viewsets.ReadOnlyModelViewSet):

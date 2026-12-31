@@ -383,6 +383,85 @@ kbd {
   .zoom { margin-left: 0; }
 }
 
+/* ── trance studio ── */
+.tc-files { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: flex-end; }
+.tc-files .field.grow { min-width: min(100%, 340px); }
+#tc-msg:empty, #tc-vocal-msg:empty { display: none; }
+.transport #tc-play { min-width: 44px; background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.transport label.inline input[type=number] { width: 5em; padding: 5px 8px; }
+.transport select, .tc-tools select, .tc-sound select { flex: 0 1 auto; padding: 5px 8px; }
+.tc-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.tc-section-tools { flex-wrap: wrap; margin-left: auto; gap: 4px; }
+.tc-section-tools input { width: 9em; padding: 5px 8px; }
+#tc-note-tools [aria-pressed="true"], .tc-places [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+
+.tc-arrange { --tc-heads: 190px; position: relative; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+.tc-grid { display: grid; min-width: 100%; }
+.tc-corner, .tc-head { position: sticky; left: 0; z-index: 3; background: var(--surface); border-right: 1px solid var(--border); }
+.tc-section {
+  display: flex; flex-direction: column; min-width: 0; padding: 4px 6px; text-align: left; cursor: pointer;
+  font: inherit; font-size: 12px; line-height: 1.3; color: var(--text); background: none; border: 0; border-left: 1px solid var(--border);
+}
+.tc-section b, .tc-section span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tc-section span { color: var(--muted); }
+.tc-section:hover { background: var(--hover); }
+.tc-section.selected { background: color-mix(in srgb, var(--accent) 14%, transparent); box-shadow: inset 0 3px 0 var(--accent); }
+.tc-head { display: flex; align-items: center; gap: 4px; padding-right: 6px; height: 32px; border-top: 1px solid var(--border); }
+.tc-head.selected { box-shadow: inset 3px 0 0 var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.tc-name {
+  flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; padding: 0 0 0 10px; overflow: hidden; cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 600; color: var(--text); background: none; border: 0; white-space: nowrap;
+}
+.tc-name .swatch { flex: none; width: 10px; height: 10px; border-radius: 3px; background: var(--c); }
+.tc-level { position: absolute; left: 10px; right: 64px; bottom: 2px; height: 2px; pointer-events: none; }
+.tc-level i { display: block; height: 100%; width: 0; background: var(--c); }
+.tc-cell {
+  height: 32px; min-width: 0; padding: 0; cursor: pointer; font: 600 13px/1 system-ui, sans-serif; color: var(--text); white-space: nowrap;
+  background: none; border: 0; border-top: 1px solid var(--border); border-left: 1px solid var(--border);
+}
+.tc-cell:hover { background: var(--hover); }
+.tc-cell.on { background: color-mix(in srgb, var(--c) 38%, var(--surface)); }
+.tc-cell.on:hover { background: color-mix(in srgb, var(--c) 50%, var(--surface)); }
+.tc-cell.silent { opacity: .4; }
+.tc-cell.selected { box-shadow: inset 0 0 0 2px var(--accent); }
+.tc-grid.painting .tc-cell { cursor: crosshair; touch-action: none; }
+
+.tc-steps { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 4px; }
+.tc-step {
+  height: 34px; padding: 0; cursor: pointer; border: 1px solid var(--border); border-radius: 5px; background: var(--bg); touch-action: none;
+}
+.tc-step:nth-child(4n+1) { border-left: 3px solid var(--muted); } /* the beats */
+.tc-step:hover { border-color: var(--muted); }
+/* How full a step is shows how loud it plays. */
+.tc-step.soft { background: linear-gradient(to top, var(--c) 35%, var(--bg) 35%); }
+.tc-step.normal { background: linear-gradient(to top, var(--c) 70%, var(--bg) 70%); }
+.tc-step.accent { background: var(--c); }
+.tc-step.now { outline: 2px solid var(--text); outline-offset: 0; }
+.tc-roll { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+#tc-roll-keys { flex: none; border-right: 1px solid var(--border); }
+.tc-roll-scroll { position: relative; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; }
+.tc-roll-scroll canvas { display: block; touch-action: pan-x; }
+.tc-roll-scroll canvas:focus-visible { outline-offset: -2px; }
+
+.tc-sound { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px 28px; padding-top: 12px; border-top: 1px solid var(--border); }
+.tc-vocal { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; border-top: 1px solid var(--border); }
+.tc-vocal .tc-tools input { flex: 1 1 9em; max-width: 18em; min-width: 0; padding: 5px 8px; }
+.tc-vocal .hint { margin: 0; font-variant-numeric: tabular-nums; }
+.tc-places { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+#tc-vocal-effects { grid-template-columns: minmax(0, 1fr); }
+.tc-label { font-size: 13px; font-weight: 600; color: var(--muted); line-height: 34px; margin-bottom: 8px; }
+.tc-controls { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px 20px; align-content: start; }
+.tc-control { display: flex; flex-direction: column; gap: 2px; font-weight: 500; }
+.tc-control > span { display: flex; justify-content: space-between; gap: 8px; white-space: nowrap; }
+.tc-control output { color: var(--text); font-variant-numeric: tabular-nums; }
+.tc-control select { padding: 3px 6px; }
+@media (max-width: 800px) {
+  .tc-arrange { --tc-heads: 150px; }
+  .tc-sound { grid-template-columns: minmax(0, 1fr); }
+  .tc-section-tools { margin-left: 0; }
+  .tc-steps { gap: 2px; }
+}
+
 /* ── disk cleanup ── */
 /* One fixed colour per file type (it follows the type, never its rank). Validated as a categorical set with
    the dataviz validator (light on #fff, dark on #1a1d23); "other" is the neutral. The legend carries names and

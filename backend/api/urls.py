@@ -7,6 +7,7 @@ router = DefaultRouter()
 router.register("transcriptions", views.TranscriptionViewSet)
 router.register("image-jobs", views.ImageJobViewSet)
 router.register("audio-jobs", views.AudioJobViewSet)
+router.register("trance-tracks", views.TranceTrackViewSet)
 router.register("snippets", views.SnippetViewSet, basename="snippet")
 
 urlpatterns = [
@@ -20,6 +21,7 @@ urlpatterns = [
     path("audio/fetch/", views.FetchAudioView.as_view()),
     path("audio/voice/", views.VoiceConvertView.as_view()),
     path("audio/voice-message/", views.VoiceMessageView.as_view()),
+    path("trance-voice/", views.TranceVoiceView.as_view()),
     path("disk/status/", views.DiskStatusView.as_view()),
     re_path(r"^disk/(?P<sub>.+)$", views.DiskProxyView.as_view()),
     *router.urls,
